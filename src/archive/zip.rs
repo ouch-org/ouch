@@ -12,7 +12,7 @@ use fs_err as fs;
 use is_executable::is_executable;
 use same_file::Handle;
 use time::{OffsetDateTime, PrimitiveDateTime, UtcOffset};
-use zip::{self, DateTime, ZipArchive, read::ZipFile};
+use zip::{self, DateTime, HasZipMetadata, ZipArchive, read::ZipFile};
 
 #[cfg(unix)]
 use crate::utils::sanitize_archive_mode;
@@ -29,6 +29,88 @@ use crate::{
     },
     warning,
 };
+
+/// Does the host that created this zip entry treat `\` as a path separator?
+///
+/// DOS/Windows-family hosts (per the entry's "version made by" host field,
+/// APPNOTE 4.4.2.2) write `\` as their path separator, so backslashes in
+/// their entry names are structure. On Unix and other hosts a backslash is
+/// an ordinary filename character (APPNOTE 4.4.17.1 only allows `/`), so
+/// splitting on it silently restructures the extracted tree and breaks
+/// round trips of archives created on those hosts.
+fn backslash_is_separator(system: zip::System) -> bool {
+    use zip::System::*;
+    matches!(system, Dos | WindowsNTFS | VFAT | Os2 | AtariSt)
+}
+
+/// Whether an entry name must be resolved with the `zip` crate's Windows path rules.
+///
+/// On Windows, `\` is a separator for the extracting platform too, so every
+/// entry has to go through the crate's checks there, whatever host wrote it.
+fn uses_windows_names(system: zip::System) -> bool {
+    cfg!(windows) || backslash_is_separator(system)
+}
+
+/// Resolves the destination path of a zip entry.
+///
+/// The `zip` crate's `enclosed_name` parses entry names as Windows paths, so
+/// it treats `\` as a path separator for every entry. Whether that is
+/// right depends on the host that created the entry, so only delegate to it
+/// for DOS/Windows-family entries, and always on Windows; for everything else,
+/// split on `/` alone.
+fn entry_path<R: Read>(file: &ZipFile<'_, R>) -> Option<PathBuf> {
+    if uses_windows_names(file.get_metadata().system) {
+        file.enclosed_name()
+    } else {
+        enclosed_name_unix(file.name())
+    }
+}
+
+/// Resolves the display path of a zip entry, falling back to a mangled
+/// name when the entry name is unsafe, mirroring the `zip` crate's
+/// `enclosed_name().unwrap_or_else(mangled_name)` with the same
+/// creating-host distinction as [`entry_path`].
+fn entry_path_or_mangled<R: Read>(file: &ZipFile<'_, R>) -> PathBuf {
+    if uses_windows_names(file.get_metadata().system) {
+        file.enclosed_name().unwrap_or_else(|| file.mangled_name())
+    } else {
+        enclosed_name_unix(file.name()).unwrap_or_else(|| mangled_name_unix(file.name()))
+    }
+}
+
+fn mangled_name_unix(name: &str) -> PathBuf {
+    let no_null = name.split('\0').next().unwrap_or("");
+    no_null
+        .split('/')
+        .filter(|component| !matches!(*component, "" | "." | ".."))
+        .collect()
+}
+
+/// Like the `zip` crate's `enclosed_name`, but only treats `/` as a path
+/// separator, preserving literal backslashes in entry names.
+fn enclosed_name_unix(name: &str) -> Option<PathBuf> {
+    if name.contains('\0') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut out_path = PathBuf::new();
+    for component in name.split('/') {
+        match component {
+            // Skip empty components (leading, repeated or trailing slashes)
+            // and current-directory components.
+            "" | "." => (),
+            ".." => {
+                depth = depth.checked_sub(1)?;
+                out_path.pop();
+            }
+            normal => {
+                depth += 1;
+                out_path.push(normal);
+            }
+        }
+    }
+    Some(out_path)
+}
 
 /// Unpacks the archive given by `archive` into the folder given by `output_folder`.
 /// Assumes that output_folder is empty
@@ -49,8 +131,8 @@ where
             Some(password) => archive.by_index_decrypt(idx, password)?,
             None => archive.by_index(idx)?,
         };
-        let relpath = match file.enclosed_name() {
-            Some(path) => path.to_owned(),
+        let relpath = match entry_path(&file) {
+            Some(path) => path,
             None => {
                 warning!("skipping entry {} with unsafe name: {}", idx, file.name());
                 continue;
@@ -166,7 +248,7 @@ where
             Err(e) => return Err(e.into()),
         };
 
-        let path = file.enclosed_name().unwrap_or_else(|| file.mangled_name()).to_owned();
+        let path = entry_path_or_mangled(&file);
         let size = Some(file.size());
 
         let file_type = if file.is_dir() {
