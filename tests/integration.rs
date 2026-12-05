@@ -2217,3 +2217,132 @@ fn merging_a_rar_asks_before_replacing_each_file() {
         .success();
     assert_eq!("Testing 123\n", fs::read_to_string(out.join("testfile.txt")).unwrap());
 }
+
+/// Zip entry names may legally contain a backslash on Unix, where `\` is an
+/// ordinary filename character and not a path separator (APPNOTE 4.4.17.1
+/// mandates forward slashes as separators; Info-ZIP unzip also preserves
+/// literal backslashes on Unix). A zip round trip of such a file must not
+/// silently restructure the tree by splitting the name at the backslash.
+#[cfg(unix)]
+#[test]
+fn zip_round_trip_preserves_backslash_in_file_name() -> Result<()> {
+    let (_tempdir, root_path) = testdir()?;
+
+    let src_path = root_path.join("src");
+    fs::create_dir_all(&src_path)?;
+    let original = src_path.join(r"back\slash.txt");
+    fs::write(&original, b"contents")?;
+
+    let archive = root_path.join("archive.zip");
+    crate::utils::cargo_bin()
+        .arg("compress")
+        .arg(&src_path)
+        .arg(&archive)
+        .assert()
+        .success();
+
+    let dest_path = root_path.join("dest");
+    fs::create_dir_all(&dest_path)?;
+    crate::utils::cargo_bin()
+        .arg("decompress")
+        .arg(&archive)
+        .arg("-d")
+        .arg(&dest_path)
+        .assert()
+        .success();
+
+    // The file must come back with its original, literal name...
+    let restored = dest_path.join("src").join(r"back\slash.txt");
+    assert!(
+        restored.is_file(),
+        "expected {} to exist after round trip",
+        restored.display()
+    );
+    assert_eq!(fs::read(&restored)?, b"contents");
+
+    // ...and must not be split into a `back/` directory.
+    assert!(
+        !dest_path.join("src").join("back").exists(),
+        "backslash in file name was wrongly treated as a path separator"
+    );
+
+    // `list` must agree with `decompress` and show the literal name.
+    let list_output = crate::utils::cargo_bin()
+        .arg("list")
+        .arg(&archive)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8_lossy(&list_output.stdout);
+    assert!(
+        stdout.contains(r"src/back\slash.txt"),
+        "list output should contain the literal name, got:\n{stdout}"
+    );
+
+    Ok(())
+}
+
+/// A zip entry whose name uses a backslash as a path separator, written by a
+/// DOS/Windows host (version-made-by host byte = 0), must still be extracted
+/// as a nested path on Unix: the backslash is a separator because the
+/// creating host says so. This is the opposite case of
+/// `zip_round_trip_preserves_backslash_in_file_name` and guards the
+/// host-aware resolution against regressing Windows-created archives
+/// (see issue #842).
+#[cfg(unix)]
+#[test]
+fn zip_windows_host_backslash_entry_extracts_as_path() -> Result<()> {
+    // Stored zip with a single entry `test_dir\test.txt` whose
+    // version-made-by host is MS-DOS (0). Generated with Info-ZIP semantics
+    // via Python's zipfile (create_system=0).
+    const FIXTURE: &[u8] = &[
+        80, 75, 3, 4, 20, 0, 0, 0, 0, 0, 0, 0, 33, 0, 170, 94, 155, 172, 25, 0, 0, 0, 25, 0, 0, 0, 17, 0, 0, 0, 116,
+        101, 115, 116, 95, 100, 105, 114, 92, 116, 101, 115, 116, 46, 116, 120, 116, 119, 105, 110, 100, 111, 119, 115,
+        32, 115, 101, 112, 97, 114, 97, 116, 111, 114, 32, 99, 111, 110, 116, 101, 110, 116, 80, 75, 1, 2, 20, 0, 20,
+        0, 0, 0, 0, 0, 0, 0, 33, 0, 170, 94, 155, 172, 25, 0, 0, 0, 25, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        128, 1, 0, 0, 0, 0, 116, 101, 115, 116, 95, 100, 105, 114, 92, 116, 101, 115, 116, 46, 116, 120, 116, 80, 75,
+        5, 6, 0, 0, 0, 0, 1, 0, 1, 0, 63, 0, 0, 0, 72, 0, 0, 0, 0, 0,
+    ];
+
+    let (_tempdir, root_path) = testdir()?;
+    let archive = root_path.join("windows.zip");
+    fs::write(&archive, FIXTURE)?;
+
+    let dest_path = root_path.join("dest");
+    fs::create_dir_all(&dest_path)?;
+    crate::utils::cargo_bin()
+        .arg("decompress")
+        .arg(&archive)
+        .arg("-d")
+        .arg(&dest_path)
+        .assert()
+        .success();
+
+    let nested = dest_path.join("test_dir").join("test.txt");
+    assert!(
+        nested.is_file(),
+        "Windows-host entry must be extracted as a nested path, expected {}",
+        nested.display()
+    );
+    assert_eq!(fs::read(&nested)?, b"windows separator content");
+    assert!(
+        !dest_path.join(r"test_dir\test.txt").exists(),
+        "Windows-host separator backslash must not become a literal file name"
+    );
+
+    let list_output = crate::utils::cargo_bin()
+        .arg("list")
+        .arg(&archive)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8_lossy(&list_output.stdout);
+    assert!(
+        stdout.contains("test_dir/test.txt"),
+        "list output should show the nested path, got:\n{stdout}"
+    );
+
+    Ok(())
+}
