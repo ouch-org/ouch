@@ -72,6 +72,10 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 return Err(FinalError::with_title("No files to compress").into());
             }
 
+            if args.password.is_some() {
+                warning!("--password has no effect when compressing: the archive will not be encrypted");
+            }
+
             // gitignore and follow_symlinks both read paths outside the declared input set so the
             // sandbox cannot confine them; run unsandboxed and say why
             let sandbox_disabled = sandbox::disabled_by_request(args.no_sandbox) || gitignore || follow_symlinks;
