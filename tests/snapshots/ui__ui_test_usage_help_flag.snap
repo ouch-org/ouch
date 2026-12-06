@@ -18,7 +18,7 @@ Commands:
 
 Options:
   -y, --yes
-          Skip [Y/n] questions, default to yes
+          Answer yes to prompts and overwrite existing output files on conflicts
 
   -n, --no
           Skip [Y/n] questions, default to no
