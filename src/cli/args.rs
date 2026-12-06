@@ -14,7 +14,7 @@ use clap::{Parser, ValueHint};
 // Disable rustdoc::bare_urls because rustdoc parses URLs differently than Clap
 #[allow(rustdoc::bare_urls)]
 pub struct CliArgs {
-    /// Skip [Y/n] questions, default to yes
+    /// Answer yes to prompts and overwrite existing output files on conflicts
     #[arg(short, long, conflicts_with = "no", global = true)]
     pub yes: bool,
 
