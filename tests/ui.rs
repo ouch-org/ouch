@@ -248,3 +248,24 @@ fn ui_test_err_decompress_output_file_exists() {
     // Answer "s" (skip) to the conflict prompt
     ui!(run_ouch_with_stdin("ouch decompress out.gz", dir, Some("s\n")));
 }
+
+#[test]
+fn ui_test_ok_decompress_directory_created_message_is_uniform_across_formats() {
+    let (_dropper, dir) = testdir().unwrap();
+
+    //prepare
+    let empty_dir = dir.join("empty");
+    std::fs::create_dir(&empty_dir).unwrap();
+    create_files_in(dir, &["input.txt"]);
+
+    for archive in ["output.zip", "output.tar.gz", "output.7z"] {
+        run_ouch(&format!("ouch compress empty input.txt {archive}"), dir);
+
+        let output = run_ouch(&format!("ouch decompress {archive} --yes"), dir);
+        assert!(
+            output.contains("Directory \"output/empty\" created")
+                || output.contains("Directory \"output\\empty\" created"),
+            "decompressing {archive} should report the created directory like the other formats, got:\n{output}"
+        );
+    }
+}
