@@ -316,7 +316,7 @@ pub fn is_broken_symlink_error(error: &io::Error, path: &Path) -> bool {
 /// Source: <https://en.wikipedia.org/wiki/List_of_file_signatures>
 pub fn try_infer_format(path: &Path) -> Option<CompressionFormat> {
     fn is_zip(buf: &[u8]) -> bool {
-        buf.len() >= 3
+        buf.len() >= 4
             && buf[..=1] == [0x50, 0x4B]
             && (buf[2..=3] == [0x3, 0x4] || buf[2..=3] == [0x5, 0x6] || buf[2..=3] == [0x7, 0x8])
     }
@@ -362,44 +362,37 @@ pub fn try_infer_format(path: &Path) -> Option<CompressionFormat> {
         buf.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])
     }
 
-    let buf = {
-        let mut buf = [0; 270];
+    // Read only the signature prefix, keeping the actual number of bytes read.
+    // In case of an open or read failure, the format cannot be inferred.
+    let mut buf = [0; 270];
+    let len = std::fs::File::open(path).ok()?.read(&mut buf).ok()?;
+    let buf = &buf[..len];
 
-        // Error cause will be ignored, so use std::fs instead of fs_err
-        let result = std::fs::File::open(path).map(|mut file| file.read(&mut buf));
-
-        // In case of file open or read failure, could not infer a extension
-        if result.is_err() {
-            return None;
-        }
-        buf
-    };
-
-    if is_zip(&buf) {
+    if is_zip(buf) {
         Some(CompressionFormat::Zip)
-    } else if is_tar(&buf) {
+    } else if is_tar(buf) {
         Some(CompressionFormat::Tar)
-    } else if is_gz(&buf) {
+    } else if is_gz(buf) {
         Some(CompressionFormat::Gzip)
-    } else if is_bz2(&buf) {
+    } else if is_bz2(buf) {
         Some(CompressionFormat::Bzip)
-    } else if is_bz3(&buf) {
+    } else if is_bz3(buf) {
         Some(CompressionFormat::Bzip3)
-    } else if is_lzma(&buf) {
+    } else if is_lzma(buf) {
         Some(CompressionFormat::Lzma)
-    } else if is_xz(&buf) {
+    } else if is_xz(buf) {
         Some(CompressionFormat::Xz)
-    } else if is_lzip(&buf) {
+    } else if is_lzip(buf) {
         Some(CompressionFormat::Lzip)
-    } else if is_lz4(&buf) {
+    } else if is_lz4(buf) {
         Some(CompressionFormat::Lz4)
-    } else if is_sz(&buf) {
+    } else if is_sz(buf) {
         Some(CompressionFormat::Snappy)
-    } else if is_zst(&buf) {
+    } else if is_zst(buf) {
         Some(CompressionFormat::Zstd)
-    } else if is_rar(&buf) {
+    } else if is_rar(buf) {
         Some(CompressionFormat::Rar)
-    } else if is_sevenz(&buf) {
+    } else if is_sevenz(buf) {
         Some(CompressionFormat::SevenZip)
     } else {
         None
@@ -501,6 +494,31 @@ mod tests {
         let path = dir.path().join("a.gz");
         std::fs::write(&path, b"\x1f\x8b\x08\x00rest").unwrap();
         assert_eq!(try_infer_format(&path), Some(CompressionFormat::Gzip));
+    }
+
+    #[test]
+    fn try_infer_format_rejects_incomplete_magic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("truncated");
+        for header in [
+            &b"PK\x05"[..],
+            &b"Rar!\x1a\x07"[..],
+            &b"Rar!\x1a\x07\x01"[..],
+            &b"\x5d"[..],
+        ] {
+            std::fs::write(&path, header).unwrap();
+            assert_eq!(try_infer_format(&path), None, "header: {header:?}");
+        }
+    }
+
+    #[test]
+    fn try_infer_format_recognizes_complete_rar_magic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rar");
+        for header in [&b"Rar!\x1a\x07\x00"[..], &b"Rar!\x1a\x07\x01\x00"[..]] {
+            std::fs::write(&path, header).unwrap();
+            assert_eq!(try_infer_format(&path), Some(CompressionFormat::Rar));
+        }
     }
 
     #[test]
