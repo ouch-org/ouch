@@ -3,6 +3,7 @@
 use std::{
     borrow::Cow,
     env,
+    ffi::OsStr,
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
@@ -104,12 +105,25 @@ pub fn file_size(path: &Path) -> Result<u64> {
 pub fn find_available_filename_by_renaming(path: &Path) -> Result<PathBuf> {
     fn create_path_with_given_index(path: &Path, i: usize) -> PathBuf {
         let parent = path.parent().unwrap_or_else(|| Path::new(""));
-        let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-
-        let new_filename = match file_name.split_once('.') {
-            Some((stem, extension)) if !stem.is_empty() => format!("{stem}_{i}.{extension}"),
-            _ => format!("{file_name}_{i}"),
+        let file_name = path.file_name().unwrap_or_default();
+        let bytes = file_name.as_encoded_bytes();
+        let (stem, extension) = match bytes.iter().position(|&byte| byte == b'.') {
+            Some(index) if index != 0 => {
+                let (stem, extension) = bytes.split_at(index);
+                // SAFETY: Both slices originate from the same OsStr and are split
+                // immediately before an ASCII '.' (a valid UTF-8 substring).
+                unsafe {
+                    (
+                        OsStr::from_encoded_bytes_unchecked(stem),
+                        OsStr::from_encoded_bytes_unchecked(extension),
+                    )
+                }
+            }
+            _ => (file_name, OsStr::new("")),
         };
+        let mut new_filename = stem.to_os_string();
+        new_filename.push(format!("_{i}"));
+        new_filename.push(extension);
 
         parent.join(new_filename)
     }
@@ -472,6 +486,41 @@ pub fn read_file_type(path: impl AsRef<Path>) -> Result<FileType> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_preserves_non_utf8_filename_and_compound_extension() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join(OsStr::from_bytes(b"archive-\xff.tar.gz"));
+        std::fs::write(&input, b"original").unwrap();
+        std::fs::write(
+            dir.path().join(OsStr::from_bytes(b"archive-\xff_1.tar.gz")),
+            b"collision",
+        )
+        .unwrap();
+
+        let renamed = find_available_filename_by_renaming(&input).unwrap();
+        assert_eq!(renamed.file_name().unwrap().as_bytes(), b"archive-\xff_2.tar.gz");
+    }
+
+    #[test]
+    fn rename_preserves_existing_dotfile_and_compound_extension_behavior() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, expected) in [
+            ("archive.tar.gz", "archive_1.tar.gz"),
+            (".hidden", ".hidden_1"),
+            ("README", "README_1"),
+        ] {
+            let input = dir.path().join(name);
+            std::fs::write(&input, b"original").unwrap();
+            assert_eq!(
+                find_available_filename_by_renaming(&input).unwrap(),
+                dir.path().join(expected)
+            );
+        }
+    }
 
     #[test]
     fn is_path_stdin_recognizes_dash() {
