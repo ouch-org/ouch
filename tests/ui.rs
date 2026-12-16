@@ -248,3 +248,13 @@ fn ui_test_err_decompress_output_file_exists() {
     // Answer "s" (skip) to the conflict prompt
     ui!(run_ouch_with_stdin("ouch decompress out.gz", dir, Some("s\n")));
 }
+
+#[test]
+fn ui_test_err_decompress_split_7z_missing_volume() {
+    let (_dropper, dir) = testdir().unwrap();
+
+    utils::create_split_7z(dir, &["archive.7z"]);
+    std::fs::remove_file(dir.join("archive.7z.002")).unwrap();
+
+    ui!(run_ouch("ouch decompress archive.7z.001 archive.7z.003", dir));
+}
