@@ -69,7 +69,8 @@ pub fn prepare_decompress_target(
         let name = output_file_path.file_name().unwrap_or_default().to_os_string();
         let file_target = output_dir.join(&name);
         let claimed = claimed_targets.contains(&file_target);
-        let resolved = if !claimed && !file_target.fs_err_try_exists()? {
+        // symlink_metadata makes a symlink in the way a conflict, not a path to write through
+        let resolved = if !claimed && fs::symlink_metadata(&file_target).is_err() {
             file_target
         } else if let Some(p) = resolve_path_conflict(&file_target, question_policy, QuestionAction::Decompression)? {
             p
@@ -100,8 +101,10 @@ pub fn prepare_decompress_target(
     let is_cwd = target == *INITIAL_CURRENT_DIR;
     // merging several inputs into the CWD is intentional so the claimed check skips it
     let claimed_by_earlier_input = !is_cwd && claimed_targets.contains(&target);
-    let is_valid = !claimed_by_earlier_input
-        && (is_cwd || !target.fs_err_try_exists()? || (target.is_dir() && target.read_dir()?.next().is_none()));
+    let existing = fs::symlink_metadata(&target).ok();
+    // a symlink is never a valid target, writing into it would leave the output directory
+    let is_empty_dir = existing.as_ref().is_some_and(|md| md.is_dir()) && target.read_dir()?.next().is_none();
+    let is_valid = !claimed_by_earlier_input && (is_cwd || existing.is_none() || is_empty_dir);
 
     let resolved = if is_valid {
         target
@@ -197,6 +200,17 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
             };
 
             let final_output_path = dir.join(file_name);
+            #[cfg(unix)]
+            let mut writer = {
+                use fs_err::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&final_output_path)?
+            };
+            #[cfg(not(unix))]
             let mut writer = fs::File::create(&final_output_path)?;
             io::copy(&mut reader, &mut writer)?;
             ControlFlow::Continue(DecompressionSummary::NonArchive {
@@ -260,7 +274,7 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
         Rar => {
             let unpack_fn: Box<dyn FnOnce(&Path) -> Result<u64>> = if options.formats.len() > 1 || input_is_stdin {
                 // unrar's C API needs a path; spill the decoded stream into the wrapper dir.
-                let mut temp_file = tempfile::Builder::new().prefix(".ouch-rar-").tempfile_in(&dir)?;
+                let mut temp_file = tempfile::Builder::new().prefix(".ouch-tmp-").tempfile_in(&dir)?;
                 copy_limited_decompression(create_decoder_up_to_first_extension()?, &mut temp_file)?;
                 Box::new(move |output_dir| {
                     crate::archive::rar::unpack_archive(
@@ -385,7 +399,7 @@ fn deduplicate_basename_wrapper(wrapper: &Path) -> Result<()> {
         if name == wrapper_name {
             // Stage under a random name to avoid colliding with the still-existing inner dir.
             let tmp = tempfile::Builder::new()
-                .prefix(".ouch-")
+                .prefix(".ouch-tmp-")
                 .tempfile_in(wrapper)?
                 .into_temp_path();
             fs::remove_file(&tmp)?;

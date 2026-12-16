@@ -118,7 +118,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 for f in &files {
                     policy.allow_read(sandbox::canonicalize_for_sandbox(f));
                 }
-                policy.set_disabled(sandbox_disabled).apply()
+                policy.set_disabled(sandbox_disabled).apply()?
             };
 
             let level = if fast {
@@ -178,6 +178,10 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             here,
             remove,
         } => {
+            if files.iter().any(|path| is_path_stdin(path)) {
+                utils::io::set_stdin_is_input();
+            }
+
             let mut files_output_paths: Vec<_> = vec![];
             let mut files_extensions: Vec<Vec<_>> = vec![];
 
@@ -304,7 +308,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 }
 
                 // Apply once and warn only about what a real sandbox cannot confine.
-                let enforced = policy.set_disabled(args.no_sandbox).apply();
+                let enforced = policy.set_disabled(args.no_sandbox).apply()?;
                 if enforced {
                     for target in home_targets {
                         warning!(
@@ -403,7 +407,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
 
             // all spills share one private temp dir so the sandbox can allow their cleanup
             let rar_spill_dir = if flat_formats.iter().any(|fs| needs_spill(fs)) {
-                Some(tempfile::tempdir()?)
+                Some(tempfile::Builder::new().prefix(".ouch-tmp-").tempdir()?)
             } else {
                 None
             };
@@ -413,7 +417,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                     let dir = rar_spill_dir
                         .as_ref()
                         .expect("spill dir is created when any input needs a spill");
-                    Some(tempfile::Builder::new().prefix(".ouch-rar-").tempfile_in(dir.path())?)
+                    Some(tempfile::Builder::new().prefix(".ouch-tmp-").tempfile_in(dir.path())?)
                 } else {
                     None
                 };
@@ -436,7 +440,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                         policy.allow_remove_dir_in(parent.to_path_buf());
                     }
                 }
-                policy.set_disabled(args.no_sandbox).apply();
+                policy.set_disabled(args.no_sandbox).apply()?;
             }
 
             let list_options = ListOptions {

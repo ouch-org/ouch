@@ -3,6 +3,7 @@
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     io::{self, prelude::*},
     ops::Not,
@@ -13,14 +14,14 @@ use fs_err as fs;
 use same_file::Handle;
 
 use crate::{
-    QuestionPolicy, Result,
+    QuestionPolicy, Result, UMASK,
     error::FinalError,
     info,
     list::{FileInArchive, ListFileType},
     utils::{
-        self, BytesFmt, FileType, FileVisibilityPolicy, PathFmt, canonicalize, create_symlink, is_same_file_as_output,
-        read_file_type, resolve_extraction_conflict, sanitize_archive_mode, set_permission_mode,
-        validate_dest_inside_root, validate_entry_path, validate_symlink_target,
+        self, BytesFmt, FileType, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, canonicalize,
+        create_symlink, is_same_file_as_output, read_file_type, resolve_extraction_conflict, sanitize_archive_mode,
+        set_permission_mode, validate_dest_inside_root, validate_entry_path, validate_symlink_target,
     },
     warning,
 };
@@ -29,6 +30,8 @@ use crate::{
 /// Assumes that output_folder is empty
 pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: QuestionPolicy) -> Result<u64> {
     let mut archive = tar::Archive::new(reader);
+    // Remove the umask bits from every extracted mode
+    archive.set_mask(*UMASK);
 
     let mut files_unpacked = 0;
     let mut read_only_dirs_and_modes = Vec::new();
@@ -50,7 +53,13 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
 
                 validate_symlink_target(&safe_relpath, &target)?;
                 validate_dest_inside_root(output_folder, &full_path)?;
-                create_symlink(&target, &full_path)?;
+
+                let Some(dest) = resolve_extraction_conflict(&full_path, question_policy)? else {
+                    continue;
+                };
+                let dest = canonical_dest_inside_root(output_folder, &dest)?;
+                create_symlink(&target, &dest)?;
+                written = Some(dest);
             }
             tar::EntryType::Link => {
                 let raw_link = entry.path()?.into_owned();
@@ -66,27 +75,39 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
 
                 validate_dest_inside_root(output_folder, &full_link_path)?;
                 validate_dest_inside_root(output_folder, &full_target_path)?;
-                fs::hard_link(&full_target_path, &full_link_path)?;
+
+                let Some(dest) = resolve_extraction_conflict(&full_link_path, question_policy)? else {
+                    continue;
+                };
+                let dest = canonical_dest_inside_root(output_folder, &dest)?;
+                fs::hard_link(&full_target_path, &dest)?;
+                written = Some(dest);
             }
             tar::EntryType::Regular | tar::EntryType::GNUSparse => {
                 let raw_path = entry.path()?.into_owned();
                 let safe_relpath = validate_entry_path(&raw_path)?;
                 let full_path = output_folder.join(&safe_relpath);
 
+                validate_dest_inside_root(output_folder, &full_path)?;
+
                 let Some(dest) = resolve_extraction_conflict(&full_path, question_policy)? else {
                     continue;
                 };
 
-                if dest == full_path {
+                let dest = if dest == full_path {
                     entry.unpack_in(output_folder)?;
+                    dest
                 } else {
+                    let dest = canonical_dest_inside_root(output_folder, &dest)?;
                     entry.unpack(&dest)?;
-                }
+                    dest
+                };
                 written = Some(dest);
             }
             tar::EntryType::Directory => {
                 let original_mode = entry.header().mode()?;
-                let is_writeable = (original_mode & 0o200) != 0;
+                let mode = sanitize_archive_mode(original_mode) & !*UMASK;
+                let is_writeable = (mode & 0o300) == 0o300;
 
                 // this is no-op when dir already exists, errs if a file with another type is found there
                 entry.unpack_in(output_folder)?;
@@ -97,10 +118,10 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
                     let original_path = entry.path()?.to_path_buf();
                     let safe_relpath = validate_entry_path(&original_path)?;
                     let unpacked = output_folder.join(&safe_relpath);
-                    set_permission_mode(&unpacked, sanitize_archive_mode(original_mode) | 0o200)?;
+                    set_permission_mode(&unpacked, mode | 0o300)?;
 
                     // Store the absolute path because the restore loop runs without changing directory.
-                    read_only_dirs_and_modes.push((unpacked, sanitize_archive_mode(original_mode)));
+                    read_only_dirs_and_modes.push((unpacked, mode));
                 }
             }
             _ => continue,
@@ -119,8 +140,9 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
         files_unpacked += 1;
     }
 
-    // Restore original mode for read-only dirs we made writeable
+    // Restore original modes deepest first, a parent without search would block its children
     if cfg!(unix) {
+        read_only_dirs_and_modes.sort_by_key(|(path, _)| Reverse(path.components().count()));
         for (path, mode) in &read_only_dirs_and_modes {
             set_permission_mode(path, *mode)?;
         }

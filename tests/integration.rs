@@ -1067,6 +1067,7 @@ fn sevenz_list_should_not_failed() {
         .success();
 
     assert!(res.get_output().stdout.find(b"README.md").is_some());
+    assert!(res.get_output().stderr.find(b"The format '.7z'").is_some());
 }
 
 #[test]
@@ -1848,10 +1849,10 @@ fn zip_special_permission_bits_are_stripped() {
         zip.finish().unwrap();
     }
 
-    // Set external_attributes to S_IFREG | setuid | setgid | sticky | 0o755.
+    // Set external_attributes to S_IFREG | setuid | setgid | sticky | 0o777.
     let mut bytes = std::fs::read(&suid_zip).unwrap();
     let cd = bytes.windows(4).position(|w| w == [0x50, 0x4b, 0x01, 0x02]).unwrap();
-    bytes[cd + 38..cd + 42].copy_from_slice(&((0o100000u32 | 0o7755) << 16).to_le_bytes());
+    bytes[cd + 38..cd + 42].copy_from_slice(&((0o100000u32 | 0o7777) << 16).to_le_bytes());
     std::fs::write(&suid_zip, &bytes).unwrap();
 
     let out_dir = test_dir.join("out");
@@ -1870,11 +1871,80 @@ fn zip_special_permission_bits_are_stripped() {
             .unwrap()
             .permissions()
             .mode();
-        // Permission bits are preserved.
-        assert_eq!(mode & 0o777, 0o755, "permission bits must be preserved");
+        // Permission bits are preserved minus the umask.
+        let expected = crate::utils::umasked(0o777, test_dir);
+        assert_eq!(
+            mode & 0o777,
+            expected,
+            "permission bits must be preserved minus the umask"
+        );
         // Setuid, setgid, and sticky bits are removed.
         assert_eq!(mode & 0o7000, 0, "special bits must be stripped");
     }
+}
+
+/// Tar modes lose special bits and get the umask applied
+#[cfg(unix)]
+#[test]
+fn tar_modes_are_applied_minus_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tempdir, test_dir) = testdir().unwrap();
+    let archive = test_dir.join("modes.tar");
+    let mut builder = tar::Builder::new(fs::File::create(&archive).unwrap());
+    let mut append = |path: &str, entry_type: tar::EntryType, mode: u32| {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(entry_type);
+        header.set_mode(mode);
+        header.set_size(0);
+        header.set_cksum();
+        builder.append_data(&mut header, path, std::io::empty()).unwrap();
+    };
+    append("dir", tar::EntryType::Directory, 0o777);
+    append("file", tar::EntryType::Regular, 0o7777);
+    // A directory the owner cannot write must still be filled
+    append("ro", tar::EntryType::Directory, 0o577);
+    append("ro/file", tar::EntryType::Regular, 0o644);
+    builder.into_inner().unwrap();
+
+    let out_dir = test_dir.join("out");
+    crate::utils::cargo_bin()
+        .arg("d")
+        .arg(&archive)
+        .arg("-d")
+        .arg(&out_dir)
+        .assert()
+        .success();
+
+    let mode = |path: &str| fs::metadata(out_dir.join(path)).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode("dir"), crate::utils::umasked(0o777, test_dir));
+    assert_eq!(mode("file"), crate::utils::umasked(0o777, test_dir));
+    assert_eq!(mode("ro"), crate::utils::umasked(0o577, test_dir));
+    assert_eq!(mode("ro/file"), crate::utils::umasked(0o644, test_dir));
+}
+
+/// Rar modes lose special bits and get the umask applied
+#[cfg(all(unix, feature = "unrar"))]
+#[test]
+fn rar_modes_are_applied_minus_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tempdir, test_dir) = testdir().unwrap();
+    let mut archive = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    // Contains `setuid` with mode 4777
+    archive.push("tests/data/setuid.rar");
+
+    let out_dir = test_dir.join("out");
+    crate::utils::cargo_bin()
+        .arg("d")
+        .arg(&archive)
+        .arg("-d")
+        .arg(&out_dir)
+        .assert()
+        .success();
+
+    let mode = fs::metadata(out_dir.join("setuid")).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, crate::utils::umasked(0o777, test_dir));
 }
 
 /// Zip entries compressed with Zstandard (method 93) must list and decompress (issue #1062).
@@ -2139,6 +2209,38 @@ fn decompress_conflict_with_dev_null_stdin_exits_nonzero() {
     );
 }
 
+/// Prompts must not read answers from an archive piped through stdin.
+#[test]
+fn decompress_from_stdin_never_reads_answers_from_the_archive() {
+    let (_tempdir, dir) = testdir().unwrap();
+    fs::write(dir.join("file.txt"), "new").unwrap();
+    for format in ["7z", "tar"] {
+        ouch!("-A", "c", dir.join("file.txt"), dir.join(format!("archive.{format}")));
+    }
+
+    // The memory use question takes its default answer
+    crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["d", "-", "--format", "7z", "-d", "out"])
+        .pipe_stdin(dir.join("archive.7z"))
+        .unwrap()
+        .assert()
+        .success();
+    assert_eq!("new", fs::read_to_string(dir.join("out").join("file.txt")).unwrap());
+
+    // A file conflict fails and keeps the existing file
+    fs::write(dir.join("file.txt"), "old").unwrap();
+    let output = crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["d", "-", "--format", "tar", "--here"])
+        .pipe_stdin(dir.join("archive.tar"))
+        .unwrap()
+        .assert()
+        .failure();
+    assert!(output.get_output().stderr.find(b"Stdin carries the archive").is_some());
+    assert_eq!("old", fs::read_to_string(dir.join("file.txt")).unwrap());
+}
+
 // Merging into a folder must ask per file instead of replacing files silently.
 #[test]
 fn merging_into_a_folder_asks_before_replacing_each_file() {
@@ -2216,4 +2318,55 @@ fn merging_a_rar_asks_before_replacing_each_file() {
         .assert()
         .success();
     assert_eq!("Testing 123\n", fs::read_to_string(out.join("testfile.txt")).unwrap());
+}
+
+// Extraction must replace a symlink in the output folder instead of writing through it
+#[cfg(unix)]
+#[test]
+fn extraction_never_writes_through_a_symlink_in_the_output_folder() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let src = dir.join("src");
+    fs::create_dir_all(src.join("sub")).unwrap();
+    fs::write(src.join("file.txt"), "archive").unwrap();
+    fs::write(src.join("sub").join("inner.txt"), "archive").unwrap();
+
+    for format in ["tar", "zip", "7z", "gz"] {
+        // a single gz file decompresses to file.txt, the archives also hold sub/inner.txt
+        let (archive, inputs): (_, &[&str]) = if format == "gz" {
+            (dir.join("file.txt.gz"), &["file.txt"])
+        } else {
+            (dir.join(format!("archive.{format}")), &["file.txt", "sub"])
+        };
+        crate::utils::cargo_bin()
+            .current_dir(&src)
+            .arg("compress")
+            .args(inputs)
+            .arg(&archive)
+            .assert()
+            .success();
+
+        let outside = dir.join(format!("outside-{format}"));
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::write(outside.join("secret"), "secret").unwrap();
+        let out = dir.join(format!("out-{format}"));
+        fs::create_dir(&out).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), out.join("file.txt")).unwrap();
+        std::os::unix::fs::symlink(outside.join("sub"), out.join("sub")).unwrap();
+
+        // run without the sandbox so the checks in ouch itself are tested, a refused entry may fail the run
+        let _ = crate::utils::cargo_bin_command()
+            .args(["--no-sandbox", "--yes", "decompress"])
+            .arg(&archive)
+            .arg("--dir")
+            .arg(&out)
+            .status()
+            .unwrap();
+
+        assert_eq!(
+            "secret",
+            fs::read_to_string(outside.join("secret")).unwrap(),
+            "{format}"
+        );
+        assert_eq!(0, fs::read_dir(outside.join("sub")).unwrap().count(), "{format}");
+    }
 }
