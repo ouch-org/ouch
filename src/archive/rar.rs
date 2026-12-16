@@ -51,10 +51,7 @@ fn move_into_place(root: &Path, dir: &Path, output_folder: &Path, question_polic
         } else if let Some(target) = resolve_extraction_conflict(&dest, question_policy)? {
             let target = canonical_dest_inside_root(output_folder, &target)?;
             let size = fs::symlink_metadata(&source)?.len();
-            std::fs::rename(&source, &target).map_err(|err| Error::Custom {
-                reason: FinalError::with_title(format!("failed to extract {}", PathFmt(&target)))
-                    .detail(err.to_string()),
-            })?;
+            fs::rename(&source, &target)?;
             info!("extracted ({}) {}", BytesFmt(size), PathFmt(&target));
             files_unpacked += 1;
         }
