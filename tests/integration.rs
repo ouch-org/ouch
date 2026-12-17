@@ -403,6 +403,19 @@ fn multiple_files_with_conflict_and_choice_to_rename_with_already_a_renamed(
     assert_same_directory(src_files_path, dest_files_path_renamed.join("src_files"), false);
 }
 
+/// Zip entries compressed with Deflate64 and BZip2 by 7-Zip.
+#[test]
+fn unpack_zip_deflate64_and_bzip2() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let archive = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("tests/data/deflate64_bzip2.zip");
+    ouch!("d", archive, "-d", dir);
+
+    let expected = "Testing 123\n".repeat(200);
+    for name in ["deflate64.txt", "bzip2.txt"] {
+        assert_eq!(expected, fs::read_to_string(dir.join(name)).unwrap(), "{name}");
+    }
+}
+
 #[cfg(feature = "unrar")]
 #[test]
 fn unpack_rar() -> Result<(), Box<dyn std::error::Error>> {
