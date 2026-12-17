@@ -72,7 +72,7 @@ pub fn compress_files(
                 #[cfg(feature = "bzip3")]
                 Box::new(
                     // Use block size of 16 MiB
-                    bzip3::write::Bz3Encoder::new(encoder, 16 * 2_usize.pow(20))?,
+                    bzip3::write::Bz3Encoder::new(encoder, bzip3::BlockSize::DEFAULT),
                 )
             }
             Lz4 => Box::new(lz4_flex::frame::FrameEncoder::new(encoder).auto_finish()),
