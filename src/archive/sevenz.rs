@@ -175,11 +175,22 @@ pub fn build_archive<W>(
     output_path: &Path,
     writer: W,
     file_visibility_policy: FileVisibilityPolicy,
+    password: Option<&[u8]>,
 ) -> Result<W>
 where
     W: Write + Seek,
 {
     let mut writer = sevenz_rust2::ArchiveWriter::new(writer)?;
+    if let Some(password) = password {
+        let password = password.to_str().map_err(|err| Error::InvalidPassword {
+            reason: err.to_string(),
+        })?;
+        // The header with the file names is encrypted too
+        writer.set_content_methods(vec![
+            sevenz_rust2::encoder_options::AesEncoderOptions::new(password.into()).into(),
+            sevenz_rust2::EncoderMethod::LZMA2.into(),
+        ]);
+    }
     let output_handle = Handle::from_path(output_path);
 
     for filename in files {

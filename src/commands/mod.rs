@@ -17,7 +17,11 @@ use crate::{
     cli::Subcommand,
     commands::{compress::compress_files, decompress::decompress_file, list::list_archive_contents},
     error::{Error, FinalError},
-    extension::{self, parse_format_flag},
+    extension::{
+        self,
+        CompressionFormat::{SevenZip, Zip},
+        parse_format_flag, split_first_compression_format,
+    },
     info, info_accessible,
     list::ListOptions,
     sandbox::{self, SandboxPolicy},
@@ -66,6 +70,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             fast,
             slow,
             follow_symlinks,
+            password,
         } => {
             // After cleaning, if there are no input files left, exit
             if files.is_empty() {
@@ -100,6 +105,18 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 formats_from_flag.as_deref(),
             )?;
             check::check_archive_formats_position(&formats, &output_path)?;
+
+            let password = password
+                .as_deref()
+                .map(|str| <[u8] as ByteSlice>::from_os_str(str).expect("convert password to bytes failed"));
+            // Refuse before the output exists, an unencrypted archive must never look encrypted
+            if password.is_some() && !matches!(split_first_compression_format(&formats).0, Zip | SevenZip) {
+                return Err(
+                    FinalError::with_title(format!("Cannot encrypt {}", PathFmt(&output_path)))
+                        .detail("Only zip and 7z archives can be encrypted")
+                        .into(),
+                );
+            }
 
             let (output_file, output_path) = match utils::create_file_or_prompt_on_conflict(
                 &output_path,
@@ -138,6 +155,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 question_policy,
                 file_visibility_policy,
                 level,
+                password,
             );
 
             if let Ok(true) = compress_result {
@@ -177,6 +195,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             output_dir,
             here,
             remove,
+            password,
         } => {
             if files.iter().any(|path| is_path_stdin(path)) {
                 utils::io::set_stdin_is_input();
@@ -342,7 +361,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                             output_dir_was_explicit,
                             here,
                             question_policy,
-                            password: args.password.as_deref().map(|str| {
+                            password: password.as_deref().map(|str| {
                                 <[u8] as ByteSlice>::from_os_str(str).expect("convert password to bytes failed")
                             }),
                             remove,
@@ -367,6 +386,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             tree,
             show_size,
             depth,
+            password,
         } => {
             let mut formats = vec![];
 
@@ -464,7 +484,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                     formats,
                     list_options,
                     question_policy,
-                    args.password
+                    password
                         .as_deref()
                         .map(|str| <[u8] as ByteSlice>::from_os_str(str).expect("convert password to bytes failed")),
                     spill.take(),
