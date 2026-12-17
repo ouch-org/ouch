@@ -88,7 +88,7 @@ pub enum Subcommand {
         follow_symlinks: bool,
 
         /// Encrypt the archive with this password, only zip and 7z support it
-        #[arg(short, long, aliases = ["pass", "pw"])]
+        #[arg(short, long, aliases = ["pass", "pw"], env = "OUCH_COMPRESS_PASSWORD", hide_env_values = true)]
         password: Option<OsString>,
     },
     /// Decompresses one or more files, optionally into another folder
@@ -111,7 +111,7 @@ pub enum Subcommand {
         remove: bool,
 
         /// Decompress with password
-        #[arg(short, long, aliases = ["pass", "pw"], env = "OUCH_PASSWORD")]
+        #[arg(short, long, aliases = ["pass", "pw"], env = "OUCH_PASSWORD", hide_env_values = true)]
         password: Option<OsString>,
     },
     /// List contents of an archive
@@ -133,7 +133,7 @@ pub enum Subcommand {
         depth: Option<u32>,
 
         /// List with password
-        #[arg(short, long, aliases = ["pass", "pw"], env = "OUCH_PASSWORD")]
+        #[arg(short, long, aliases = ["pass", "pw"], env = "OUCH_PASSWORD", hide_env_values = true)]
         password: Option<OsString>,
     },
 }

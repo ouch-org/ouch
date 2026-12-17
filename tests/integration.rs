@@ -1271,6 +1271,27 @@ fn compress_with_password_encrypts_or_fails() {
         .current_dir(dir)
         .assert()
         .success();
+
+    // An empty password protects nothing
+    crate::utils::cargo_bin()
+        .args(["compress", "in.txt", "empty.zip", "--password", ""])
+        .current_dir(dir)
+        .assert()
+        .failure();
+    assert!(!dir.join("empty.zip").exists());
+
+    // The compress variable encrypts like --password
+    crate::utils::cargo_bin()
+        .args(["compress", "in.txt", "env.zip"])
+        .env("OUCH_COMPRESS_PASSWORD", "pw")
+        .current_dir(dir)
+        .assert()
+        .success();
+    crate::utils::cargo_bin()
+        .args(["decompress", "env.zip", "-d", "env-plain"])
+        .current_dir(dir)
+        .assert()
+        .failure();
 }
 
 /// Compressing onto an existing directory name must fail and leave that

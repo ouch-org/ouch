@@ -41,6 +41,8 @@ pub fn cargo_bin_command() -> std::process::Command {
     // Run the whole suite with the sandbox enabled.
     // Clear any inherited OUCH_NO_SANDBOX so a stray value cannot disable it.
     cmd.env_remove("OUCH_NO_SANDBOX");
+    // A compress password from the shell would make tar and other formats fail
+    cmd.env_remove("OUCH_COMPRESS_PASSWORD");
     cmd
 }
 

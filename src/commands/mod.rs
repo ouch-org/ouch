@@ -110,12 +110,24 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 .as_deref()
                 .map(|str| <[u8] as ByteSlice>::from_os_str(str).expect("convert password to bytes failed"));
             // Refuse before the output exists, an unencrypted archive must never look encrypted
-            if password.is_some() && !matches!(split_first_compression_format(&formats).0, Zip | SevenZip) {
-                return Err(
-                    FinalError::with_title(format!("Cannot encrypt {}", PathFmt(&output_path)))
-                        .detail("Only zip and 7z archives can be encrypted")
-                        .into(),
-                );
+            if let Some(password) = password {
+                let format = split_first_compression_format(&formats).0;
+                let reason = if !matches!(format, Zip | SevenZip) {
+                    Some("Only zip and 7z archives can be encrypted")
+                } else if password.is_empty() {
+                    Some("The password is empty")
+                } else if matches!(format, SevenZip) && password.to_str().is_err() {
+                    Some("A 7z password must be valid UTF-8")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    return Err(
+                        FinalError::with_title(format!("Cannot encrypt {}", PathFmt(&output_path)))
+                            .detail(reason)
+                            .into(),
+                    );
+                }
             }
 
             let (output_file, output_path) = match utils::create_file_or_prompt_on_conflict(
