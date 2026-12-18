@@ -1070,6 +1070,57 @@ fn sevenz_list_should_not_failed() {
     assert!(res.get_output().stderr.find(b"The format '.7z'").is_some());
 }
 
+fn create_listing_archive(dir: &Path, archive: &str) {
+    let file = dir.join("note.txt");
+    fs::write(&file, b"synthetic archive contents").unwrap();
+    crate::utils::cargo_bin()
+        .args(["compress", "--yes"])
+        .arg(&file)
+        .arg(dir.join(archive))
+        .assert()
+        .success();
+}
+
+fn assert_listing_prompt(dir: &Path, archive: &str, warning: &str) {
+    let assertion = crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["list", archive, "--tree"])
+        .write_stdin("y\n")
+        .assert()
+        .success();
+    let output = assertion.get_output();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(warning), "{stderr}");
+    assert!(stderr.contains("Do you want to list '"), "{stderr}");
+    assert!(!stderr.contains("Do you want to decompress '"), "{stderr}");
+    assert!(output.stdout.find(b"note.txt").is_some());
+}
+
+#[test]
+fn list_with_unrecognized_extension_uses_list_prompt() {
+    let (_tempdir, dir) = testdir().unwrap();
+    create_listing_archive(dir, "archive.zip");
+    let archive = "package.sublime-package";
+    fs::rename(dir.join("archive.zip"), dir.join(archive)).unwrap();
+    assert_listing_prompt(dir, archive, "No recognized extensions in ");
+}
+
+#[test]
+fn list_layered_zip_uses_list_prompt_and_zip_warning() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let archive = "archive.zip.gz";
+    create_listing_archive(dir, archive);
+    assert_listing_prompt(dir, archive, "When chaining '.zip' with other formats");
+}
+
+#[test]
+fn list_layered_sevenz_uses_list_prompt_and_sevenz_warning() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let archive = "archive.7z.gz";
+    create_listing_archive(dir, archive);
+    assert_listing_prompt(dir, archive, "When chaining '.7z' with other formats");
+}
+
 #[test]
 fn list_show_size_displays_uncompressed_sizes() {
     let (_tempdir, root_path) = testdir().unwrap();
@@ -1222,6 +1273,76 @@ fn compress_with_rename_conflict() {
     assert!(root_path.join("archive.tar.gz").exists());
     assert!(root_path.join("archive_1.tar.gz").exists());
     assert!(root_path.join("archive_2.tar.gz").exists());
+}
+
+// --password encrypts zip and 7z archives and is refused for formats that cannot be encrypted
+#[test]
+fn compress_with_password_encrypts_or_fails() {
+    let (_tempdir, dir) = testdir().unwrap();
+    fs::write(dir.join("in.txt"), "secret").unwrap();
+
+    for archive in ["out.zip", "out.7z"] {
+        crate::utils::cargo_bin()
+            .args(["compress", "in.txt", archive, "--password", "pw"])
+            .current_dir(dir)
+            .assert()
+            .success();
+        crate::utils::cargo_bin()
+            .args(["decompress", archive, "-d", &format!("{archive}-plain")])
+            .current_dir(dir)
+            .assert()
+            .failure();
+        crate::utils::cargo_bin()
+            .args([
+                "decompress",
+                archive,
+                "-d",
+                &format!("{archive}-out"),
+                "--password",
+                "pw",
+            ])
+            .current_dir(dir)
+            .assert()
+            .success();
+        let out = dir.join(format!("{archive}-out"));
+        assert_eq!("secret", fs::read_to_string(out.join("in.txt")).unwrap());
+    }
+
+    crate::utils::cargo_bin()
+        .args(["compress", "in.txt", "out.tar.gz", "--password", "pw"])
+        .current_dir(dir)
+        .assert()
+        .failure();
+    assert!(!dir.join("out.tar.gz").exists());
+
+    // The environment variable only serves decompress and list
+    crate::utils::cargo_bin()
+        .args(["compress", "in.txt", "out.tar.gz"])
+        .env("OUCH_PASSWORD", "pw")
+        .current_dir(dir)
+        .assert()
+        .success();
+
+    // An empty password protects nothing
+    crate::utils::cargo_bin()
+        .args(["compress", "in.txt", "empty.zip", "--password", ""])
+        .current_dir(dir)
+        .assert()
+        .failure();
+    assert!(!dir.join("empty.zip").exists());
+
+    // The compress variable encrypts like --password
+    crate::utils::cargo_bin()
+        .args(["compress", "in.txt", "env.zip"])
+        .env("OUCH_COMPRESS_PASSWORD", "pw")
+        .current_dir(dir)
+        .assert()
+        .success();
+    crate::utils::cargo_bin()
+        .args(["decompress", "env.zip", "-d", "env-plain"])
+        .current_dir(dir)
+        .assert()
+        .failure();
 }
 
 /// Compressing onto an existing directory name must fail and leave that

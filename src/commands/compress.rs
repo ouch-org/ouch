@@ -40,6 +40,7 @@ pub fn compress_files(
     question_policy: QuestionPolicy,
     file_visibility_policy: FileVisibilityPolicy,
     level: Option<i16>,
+    password: Option<&[u8]>,
 ) -> Result<bool> {
     // If the input files contain a directory, then the total size will be underestimated
     let file_writer = BufWriter::with_capacity(BUFFER_CAPACITY, output_file);
@@ -174,6 +175,7 @@ pub fn compress_files(
                 &mut vec_buffer,
                 file_visibility_policy,
                 follow_symlinks,
+                password,
             )?;
             vec_buffer.rewind()?;
             io::copy(&mut vec_buffer, &mut writer)?;
@@ -197,7 +199,7 @@ pub fn compress_files(
             }
 
             let mut vec_buffer = Cursor::new(vec![]);
-            archive::sevenz::build_archive(&files, output_path, &mut vec_buffer, file_visibility_policy)?;
+            archive::sevenz::build_archive(&files, output_path, &mut vec_buffer, file_visibility_policy, password)?;
             vec_buffer.rewind()?;
             io::copy(&mut vec_buffer, &mut writer)?;
         }
