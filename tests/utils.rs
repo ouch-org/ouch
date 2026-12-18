@@ -52,6 +52,25 @@ pub fn testdir() -> io::Result<(tempfile::TempDir, &'static Path)> {
     Ok((dir, Box::leak(path)))
 }
 
+/// Compresses `data/file.txt` to a 7z archive split into three volumes for each name.
+pub fn create_split_7z(dir: &Path, names: &[&str]) {
+    fs::create_dir(dir.join("data")).unwrap();
+    fs::write(dir.join("data").join("file.txt"), "split content").unwrap();
+    cargo_bin()
+        .args(["-A", "c"])
+        .arg(dir.join("data"))
+        .arg(dir.join("archive.7z"))
+        .assert()
+        .success();
+    let archive = fs::read(dir.join("archive.7z")).unwrap();
+    fs::remove_file(dir.join("archive.7z")).unwrap();
+    for name in names {
+        for (index, chunk) in archive.chunks(archive.len().div_ceil(3)).enumerate() {
+            fs::write(dir.join(format!("{name}.{:03}", index + 1)), chunk).unwrap();
+        }
+    }
+}
+
 /// Expected mode for `mode` under the current umask, taken from a new directory
 #[cfg(unix)]
 pub fn umasked(mode: u32, dir: &Path) -> u32 {

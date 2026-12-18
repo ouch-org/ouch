@@ -250,6 +250,16 @@ fn ui_test_err_decompress_output_file_exists() {
 }
 
 #[test]
+fn ui_test_err_decompress_split_7z_missing_volume() {
+    let (_dropper, dir) = testdir().unwrap();
+
+    utils::create_split_7z(dir, &["archive.7z"]);
+    std::fs::remove_file(dir.join("archive.7z.002")).unwrap();
+
+    ui!(run_ouch("ouch decompress archive.7z.001 archive.7z.003", dir));
+}
+
+#[test]
 fn ui_test_ok_decompress_directory_created_message_is_uniform_across_formats() {
     let (_dropper, dir) = testdir().unwrap();
 

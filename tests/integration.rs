@@ -2441,6 +2441,64 @@ fn merging_a_rar_asks_before_replacing_each_file() {
     assert_eq!("Testing 123\n", fs::read_to_string(out.join("testfile.txt")).unwrap());
 }
 
+/// A split 7z archive is listed and decompressed from its first volume and the remove option deletes only its volumes.
+#[test]
+fn split_7z_archive() {
+    let (_tempdir, dir) = testdir().unwrap();
+    crate::utils::create_split_7z(dir, &["archive.7z", "backup.tar.7z"]);
+    // Same name pattern but after the end of the archive
+    fs::write(dir.join("archive.7z.004"), "other").unwrap();
+
+    let list = crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["list", "archive.7z.001"])
+        .assert()
+        .success();
+    assert!(list.get_output().stdout.find(b"data/file.txt").is_some());
+
+    crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["decompress", "archive.7z.001", "--remove"])
+        .assert()
+        .success();
+    let file = dir.join("archive").join("data").join("file.txt");
+    assert_eq!("split content", fs::read_to_string(file).unwrap());
+    assert!((1..=3).all(|number| !dir.join(format!("archive.7z.{number:03}")).exists()));
+    assert!(dir.join("archive.7z.004").exists());
+
+    // An invalid archive name still finds the format by signature
+    ouch!("-A", "d", dir.join("backup.tar.7z.001"), "-d", dir.join("backup"));
+    let file = dir.join("backup").join("data").join("file.txt");
+    assert_eq!("split content", fs::read_to_string(file).unwrap());
+}
+
+/// Passing every volume of a split 7z archive reads it once from its first volume.
+#[test]
+fn split_7z_archive_with_all_volumes() {
+    let (_tempdir, dir) = testdir().unwrap();
+    crate::utils::create_split_7z(dir, &["archive.7z"]);
+    let volumes = ["archive.7z.001", "archive.7z.002", "archive.7z.003"];
+
+    let list = crate::utils::cargo_bin()
+        .current_dir(dir)
+        .arg("list")
+        .args(volumes)
+        .assert()
+        .success();
+    assert!(list.get_output().stdout.find(b"data/file.txt").is_some());
+
+    crate::utils::cargo_bin()
+        .current_dir(dir)
+        .arg("decompress")
+        .args(volumes)
+        .arg("--remove")
+        .assert()
+        .success();
+    let file = dir.join("archive").join("data").join("file.txt");
+    assert_eq!("split content", fs::read_to_string(file).unwrap());
+    assert!(volumes.iter().all(|volume| !dir.join(volume).exists()));
+}
+
 // Extraction must replace a symlink in the output folder instead of writing through it
 #[cfg(unix)]
 #[test]
