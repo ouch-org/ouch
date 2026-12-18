@@ -46,6 +46,8 @@ unrar = { package = "unrar-ng", version = "0.7.6", optional = true }
 zip = { version = "9.2.1", default-features = false, features = [
     "time",
     "aes-crypto",
+    "bzip2",
+    "deflate64",
     "zstd",
 ] }
 zstd = { version = "0.14.3", default-features = false, features = ["zstdmt"] }
