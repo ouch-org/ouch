@@ -56,7 +56,7 @@ where
             }
 
             if entry.is_directory() {
-                info!("File {} extracted to {}", entry.name(), PathFmt(&file_path));
+                info!("Directory {} created", PathFmt(&file_path));
                 if let Err(err) = create_dir_inside_root(output_path, &file_path) {
                     conflict_error = Some(err);
                     return Ok(false);
