@@ -4,7 +4,7 @@ mod compress;
 mod decompress;
 mod list;
 
-use std::path::PathBuf;
+use std::{ffi::OsStr, path::PathBuf};
 
 use bstr::ByteSlice;
 use decompress::{DecompressOptions, PreparedTarget, prepare_decompress_target};
@@ -17,7 +17,11 @@ use crate::{
     cli::Subcommand,
     commands::{compress::compress_files, decompress::decompress_file, list::list_archive_contents},
     error::{Error, FinalError},
-    extension::{self, parse_format_flag},
+    extension::{
+        self,
+        CompressionFormat::{SevenZip, Zip},
+        parse_format_flag, split_first_compression_format,
+    },
     info, info_accessible,
     list::ListOptions,
     sandbox::{self, SandboxPolicy},
@@ -48,6 +52,17 @@ fn warn_user_about_loading_sevenz_in_memory() {
     eprintln!("{}[WARNING]{}: {SEVENZ_IN_MEMORY_LIMITATION_WARNING}", *ORANGE, *RESET);
 }
 
+/// Convert the password from the command line into bytes, which is what the archive libraries take.
+fn password_bytes(password: Option<&OsStr>) -> Result<Option<&[u8]>> {
+    password
+        .map(|password| {
+            <[u8] as ByteSlice>::from_os_str(password).ok_or_else(|| Error::InvalidPassword {
+                reason: "the password is not valid Unicode".to_string(),
+            })
+        })
+        .transpose()
+}
+
 /// This function checks what command needs to be run and performs A LOT of ahead-of-time checks
 /// to assume everything is OK.
 ///
@@ -66,6 +81,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             fast,
             slow,
             follow_symlinks,
+            password,
         } => {
             // After cleaning, if there are no input files left, exit
             if files.is_empty() {
@@ -101,6 +117,28 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             )?;
             check::check_archive_formats_position(&formats, &output_path)?;
 
+            let password = password_bytes(password.as_deref())?;
+            // Refuse before the output exists, an unencrypted archive must never look encrypted
+            if let Some(password) = password {
+                let format = split_first_compression_format(&formats).0;
+                let reason = if !matches!(format, Zip | SevenZip) {
+                    Some("Only zip and 7z archives can be encrypted")
+                } else if password.is_empty() {
+                    Some("The password is empty")
+                } else if matches!(format, SevenZip) && password.to_str().is_err() {
+                    Some("A 7z password must be valid UTF-8")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    return Err(
+                        FinalError::with_title(format!("Cannot encrypt {}", PathFmt(&output_path)))
+                            .detail(reason)
+                            .into(),
+                    );
+                }
+            }
+
             let (output_file, output_path) = match utils::create_file_or_prompt_on_conflict(
                 &output_path,
                 question_policy,
@@ -118,7 +156,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 for f in &files {
                     policy.allow_read(sandbox::canonicalize_for_sandbox(f));
                 }
-                policy.set_disabled(sandbox_disabled).apply()
+                policy.set_disabled(sandbox_disabled).apply()?
             };
 
             let level = if fast {
@@ -138,6 +176,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 question_policy,
                 file_visibility_policy,
                 level,
+                password,
             );
 
             if let Ok(true) = compress_result {
@@ -177,7 +216,14 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             output_dir,
             here,
             remove,
+            password,
         } => {
+            let password = password_bytes(password.as_deref())?;
+
+            if files.iter().any(|path| is_path_stdin(path)) {
+                utils::io::set_stdin_is_input();
+            }
+
             let mut files_output_paths: Vec<_> = vec![];
             let mut files_extensions: Vec<Vec<_>> = vec![];
 
@@ -304,7 +350,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 }
 
                 // Apply once and warn only about what a real sandbox cannot confine.
-                let enforced = policy.set_disabled(args.no_sandbox).apply();
+                let enforced = policy.set_disabled(args.no_sandbox).apply()?;
                 if enforced {
                     for target in home_targets {
                         warning!(
@@ -338,9 +384,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                             output_dir_was_explicit,
                             here,
                             question_policy,
-                            password: args.password.as_deref().map(|str| {
-                                <[u8] as ByteSlice>::from_os_str(str).expect("convert password to bytes failed")
-                            }),
+                            password,
                             remove,
                             prepared,
                         })
@@ -363,7 +407,9 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             tree,
             show_size,
             depth,
+            password,
         } => {
+            let password = password_bytes(password.as_deref())?;
             let mut formats = vec![];
 
             if let Some(format) = args.format {
@@ -403,7 +449,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
 
             // all spills share one private temp dir so the sandbox can allow their cleanup
             let rar_spill_dir = if flat_formats.iter().any(|fs| needs_spill(fs)) {
-                Some(tempfile::tempdir()?)
+                Some(tempfile::Builder::new().prefix(".ouch-tmp-").tempdir()?)
             } else {
                 None
             };
@@ -413,7 +459,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                     let dir = rar_spill_dir
                         .as_ref()
                         .expect("spill dir is created when any input needs a spill");
-                    Some(tempfile::Builder::new().prefix(".ouch-rar-").tempfile_in(dir.path())?)
+                    Some(tempfile::Builder::new().prefix(".ouch-tmp-").tempfile_in(dir.path())?)
                 } else {
                     None
                 };
@@ -436,7 +482,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                         policy.allow_remove_dir_in(parent.to_path_buf());
                     }
                 }
-                policy.set_disabled(args.no_sandbox).apply();
+                policy.set_disabled(args.no_sandbox).apply()?;
             }
 
             let list_options = ListOptions {
@@ -460,9 +506,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                     formats,
                     list_options,
                     question_policy,
-                    args.password
-                        .as_deref()
-                        .map(|str| <[u8] as ByteSlice>::from_os_str(str).expect("convert password to bytes failed")),
+                    password,
                     spill.take(),
                 )?;
             }

@@ -22,10 +22,10 @@ use crate::{
     info, info_accessible,
     list::{FileInArchive, ListFileType},
     utils::{
-        BytesFmt, FileType, FileVisibilityPolicy, PathFmt, canonicalize, cd_into_same_dir_as,
-        copy_limited_decompression, create_symlink, ensure_parent_dir_exists, get_invalid_utf8_paths,
-        is_same_file_as_output, pretty_format_list_of_paths, read_file_type, resolve_extraction_conflict,
-        strip_cur_dir, validate_dest_inside_root, validate_symlink_target,
+        BytesFmt, FileType, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, canonicalize,
+        cd_into_same_dir_as, copy_limited_decompression, create_dir_inside_root, create_symlink,
+        get_invalid_utf8_paths, is_same_file_as_output, pretty_format_list_of_paths, read_file_type,
+        resolve_extraction_conflict, validate_dest_inside_root, validate_symlink_target,
     },
     warning,
 };
@@ -52,7 +52,8 @@ where
         let relpath = match file.enclosed_name() {
             Some(path) => path.to_owned(),
             None => {
-                warning!("skipping entry {} with unsafe name: {}", idx, file.name());
+                let name = file.name().unwrap_or_else(|_| String::from_utf8_lossy(file.name_raw()));
+                warning!("skipping entry {} with unsafe name: {}", idx, name);
                 continue;
             }
         };
@@ -63,7 +64,7 @@ where
 
         display_zip_comment_if_exists(&file);
 
-        match file.name().ends_with('/') {
+        match file.name()?.ends_with('/') {
             _is_dir @ true => {
                 info!("Directory {} created", PathFmt(&file_path));
 
@@ -77,30 +78,26 @@ where
                     let target = symlink_target_from_bytes(&target_bytes);
 
                     validate_symlink_target(&relpath, &target)?;
+                    let file_path = canonical_dest_inside_root(output_folder, &file_path)?;
                     #[cfg(unix)]
                     std::os::unix::fs::symlink(&target, &file_path)?;
                     #[cfg(windows)]
-                    std::os::windows::fs::symlink_dir(&target, file_path)?;
+                    std::os::windows::fs::symlink_dir(&target, &file_path)?;
                 } else {
-                    fs::create_dir_all(&file_path)?;
+                    create_dir_inside_root(output_folder, &file_path)?;
                 }
             }
             _is_file @ false => {
-                ensure_parent_dir_exists(&file_path)?;
-                let file_path = strip_cur_dir(file_path.as_path());
+                create_dir_inside_root(output_folder, file_path.parent().unwrap_or(output_folder))?;
 
                 let mode = file.unix_mode();
                 let is_symlink = mode.is_some_and(|mode| mode & 0o170000 == 0o120000);
 
-                // Symlink creation fails on its own when the path is taken.
-                let mut resolved = None;
-                if !is_symlink {
-                    let Some(path) = resolve_extraction_conflict(file_path, question_policy)? else {
-                        continue;
-                    };
-                    resolved = Some(path);
-                }
-                let file_path = resolved.as_deref().unwrap_or(file_path);
+                let Some(resolved) = resolve_extraction_conflict(&file_path, question_policy)? else {
+                    continue;
+                };
+                let resolved = canonical_dest_inside_root(output_folder, &resolved)?;
+                let file_path = resolved.as_path();
 
                 if is_symlink {
                     // Symlink targets are arbitrary bytes on Unix, not guaranteed UTF-8; read as bytes.
@@ -119,13 +116,12 @@ where
                         let mode = file.unix_mode().and_then(valid_unix_permissions).unwrap_or(0o644);
                         fs::OpenOptions::new()
                             .write(true)
-                            .create(true)
-                            .truncate(true)
+                            .create_new(true)
                             .mode(mode)
                             .open(file_path)?
                     };
                     #[cfg(not(unix))]
-                    let mut output_file = fs::File::create(file_path)?;
+                    let mut output_file = fs::OpenOptions::new().write(true).create_new(true).open(file_path)?;
                     {
                         copy_limited_decompression(&mut file, &mut output_file)?;
                     }
@@ -166,7 +162,10 @@ where
             Err(e) => return Err(e.into()),
         };
 
-        let path = file.enclosed_name().unwrap_or_else(|| file.mangled_name()).to_owned();
+        let path = match file.enclosed_name() {
+            Some(path) => path,
+            None => file.mangled_name()?,
+        };
         let size = Some(file.size());
 
         let file_type = if file.is_dir() {
@@ -197,6 +196,7 @@ pub fn build_archive<W>(
     writer: W,
     file_visibility_policy: FileVisibilityPolicy,
     follow_symlinks: bool,
+    password: Option<&[u8]>,
 ) -> Result<W>
 where
     W: Write + Seek,
@@ -208,6 +208,11 @@ where
     // the format is widely supported and the 20B cost is negligible
     let default_options = zip::write::SimpleFileOptions::default().large_file(true);
     let default_executable_options = default_options.unix_permissions(0o755);
+    // Zip cannot encrypt entry names, only the data of files and symlinks
+    let encrypted = |options: zip::write::SimpleFileOptions| match password {
+        Some(password) => options.with_aes_encryption_bytes(zip::AesMode::Aes256, password),
+        None => options,
+    };
 
     // Vec of any filename that failed the UTF-8 check
     let invalid_unicode_filenames = get_invalid_utf8_paths(input_filenames);
@@ -276,7 +281,7 @@ where
                     // Updated last modified time
                     let last_modified_time = options.last_modified_time(get_last_modified_time(&file));
 
-                    writer.start_file(entry_name, last_modified_time)?;
+                    writer.start_file(entry_name, encrypted(last_modified_time))?;
                     io::copy(&mut file, &mut writer)?;
                 }
                 FileType::Directory => {
@@ -296,7 +301,7 @@ where
                     #[cfg(windows)]
                     let symlink_options = default_options.unix_permissions(0o120777);
 
-                    writer.add_symlink(entry_name, target_name, symlink_options)?;
+                    writer.add_symlink(entry_name, target_name, encrypted(symlink_options))?;
                 }
             }
         }
@@ -332,7 +337,8 @@ fn display_zip_comment_if_exists<R: Read>(file: &ZipFile<'_, R>) {
         // the future, maybe asking the user if he wants to display the comment
         // (informing him of its size) would be sensible for both normal and
         // accessibility mode..
-        info_accessible!("Found comment in {}: {}", file.name(), comment);
+        let name = file.name().unwrap_or_else(|_| String::from_utf8_lossy(file.name_raw()));
+        info_accessible!("Found comment in {}: {}", name, comment);
     }
 }
 
@@ -399,7 +405,7 @@ fn unix_set_permissions<R: Read>(file_path: &Path, file: &ZipFile<'_, R>) -> Res
 
     // Apply the entry's permissions only when it carries a valid Unix mode.
     if let Some(mode) = file.unix_mode().and_then(valid_unix_permissions) {
-        fs::set_permissions(file_path, Permissions::from_mode(mode))?;
+        fs::set_permissions(file_path, Permissions::from_mode(mode & !*crate::UMASK))?;
     }
 
     Ok(())
