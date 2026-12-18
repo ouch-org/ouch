@@ -242,6 +242,23 @@ Versions used:
 - [`unzip`][infozip] _6.00_
 - [`zip`][infozip] _3.0_
 
+# Alternatives
+
+`ouch` uses one command with subcommands to create, extract, and list archives.
+Other projects offer different interfaces:
+
+- [atool](https://www.nongnu.org/atool/) calls installed archive programs and
+  uses separate commands to create (`apack`), extract (`aunpack`), and list
+  (`als`) archives.
+- [XCompress](https://github.com/magiclen/xcompress) is a Linux command-line
+  tool that creates and extracts archives using programs such as GNU `tar`
+  and 7-Zip.
+- [The Unarchiver's command-line tools](https://theunarchiver.com/command-line)
+  provide `unar` for extraction and `lsar` for listing, but do not create
+  archives.
+- [mholt/archives](https://github.com/mholt/archives), the successor to
+  `mholt/archiver`, is a Go library rather than a command-line replacement.
+
 # Contributing
 
 Contributions of all sizes are welcome and appreciated!
