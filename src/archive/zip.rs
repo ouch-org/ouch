@@ -196,6 +196,7 @@ pub fn build_archive<W>(
     writer: W,
     file_visibility_policy: FileVisibilityPolicy,
     follow_symlinks: bool,
+    password: Option<&[u8]>,
 ) -> Result<W>
 where
     W: Write + Seek,
@@ -207,6 +208,11 @@ where
     // the format is widely supported and the 20B cost is negligible
     let default_options = zip::write::SimpleFileOptions::default().large_file(true);
     let default_executable_options = default_options.unix_permissions(0o755);
+    // Zip cannot encrypt entry names, only the data of files and symlinks
+    let encrypted = |options: zip::write::SimpleFileOptions| match password {
+        Some(password) => options.with_aes_encryption_bytes(zip::AesMode::Aes256, password),
+        None => options,
+    };
 
     // Vec of any filename that failed the UTF-8 check
     let invalid_unicode_filenames = get_invalid_utf8_paths(input_filenames);
@@ -275,7 +281,7 @@ where
                     // Updated last modified time
                     let last_modified_time = options.last_modified_time(get_last_modified_time(&file));
 
-                    writer.start_file(entry_name, last_modified_time)?;
+                    writer.start_file(entry_name, encrypted(last_modified_time))?;
                     io::copy(&mut file, &mut writer)?;
                 }
                 FileType::Directory => {
@@ -295,7 +301,7 @@ where
                     #[cfg(windows)]
                     let symlink_options = default_options.unix_permissions(0o120777);
 
-                    writer.add_symlink(entry_name, target_name, symlink_options)?;
+                    writer.add_symlink(entry_name, target_name, encrypted(symlink_options))?;
                 }
             }
         }

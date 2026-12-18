@@ -34,10 +34,6 @@ pub struct CliArgs {
     #[arg(short, long, global = true)]
     pub format: Option<String>,
 
-    /// Decompress or list with password
-    #[arg(short, long = "password", aliases = ["pass", "pw"], env = "OUCH_PASSWORD", global = true)]
-    pub password: Option<OsString>,
-
     /// Concurrent working threads
     #[arg(short = 'c', long, global = true)]
     pub threads: Option<usize>,
@@ -90,6 +86,10 @@ pub enum Subcommand {
         /// Read from target files instead of from symlinks (relevant for `tar` and `zip`)
         #[arg(long, short = 'S')]
         follow_symlinks: bool,
+
+        /// Encrypt the archive with this password, only zip and 7z support it
+        #[arg(short, long, aliases = ["pass", "pw"], env = "OUCH_COMPRESS_PASSWORD", hide_env_values = true)]
+        password: Option<OsString>,
     },
     /// Decompresses one or more files, optionally into another folder
     #[command(visible_alias = "d")]
@@ -109,6 +109,10 @@ pub enum Subcommand {
         /// Remove the source file after successful decompression
         #[arg(short = 'r', long)]
         remove: bool,
+
+        /// Decompress with password
+        #[arg(short, long, aliases = ["pass", "pw"], env = "OUCH_PASSWORD", hide_env_values = true)]
+        password: Option<OsString>,
     },
     /// List contents of an archive
     #[command(visible_aliases = ["l", "ls"])]
@@ -127,6 +131,10 @@ pub enum Subcommand {
         /// Only list entries up to this recursion limit
         #[arg(long)]
         depth: Option<u32>,
+
+        /// List with password
+        #[arg(short, long, aliases = ["pass", "pw"], env = "OUCH_PASSWORD", hide_env_values = true)]
+        password: Option<OsString>,
     },
 }
 
@@ -162,8 +170,6 @@ mod tests {
             accessible: false,
             quiet: false,
             format: None,
-            // This is usually replaced in assertion tests
-            password: None,
             threads: None,
             no_sandbox: false,
             cmd: Subcommand::Decompress {
@@ -172,6 +178,7 @@ mod tests {
                 output_dir: None,
                 here: false,
                 remove: false,
+                password: None,
             },
         }
     }
@@ -186,6 +193,7 @@ mod tests {
                     output_dir: None,
                     here: false,
                     remove: false,
+                    password: None,
                 },
                 ..mock_cli_args()
             }
@@ -198,6 +206,7 @@ mod tests {
                     output_dir: None,
                     here: false,
                     remove: false,
+                    password: None,
                 },
                 ..mock_cli_args()
             }
@@ -210,6 +219,7 @@ mod tests {
                     output_dir: None,
                     here: false,
                     remove: false,
+                    password: None,
                 },
                 ..mock_cli_args()
             }
@@ -227,6 +237,7 @@ mod tests {
                     fast: false,
                     slow: false,
                     follow_symlinks: false,
+                    password: None,
                 },
                 ..mock_cli_args()
             }
@@ -243,6 +254,7 @@ mod tests {
                     fast: false,
                     slow: false,
                     follow_symlinks: false,
+                    password: None,
                 },
                 ..mock_cli_args()
             }
@@ -259,6 +271,7 @@ mod tests {
                     fast: false,
                     slow: false,
                     follow_symlinks: false,
+                    password: None,
                 },
                 ..mock_cli_args()
             }
@@ -286,6 +299,7 @@ mod tests {
                         fast: false,
                         slow: false,
                         follow_symlinks: false,
+                        password: None,
                     },
                     format: Some("tar.gz".into()),
                     ..mock_cli_args()

@@ -1224,6 +1224,76 @@ fn compress_with_rename_conflict() {
     assert!(root_path.join("archive_2.tar.gz").exists());
 }
 
+// --password encrypts zip and 7z archives and is refused for formats that cannot be encrypted
+#[test]
+fn compress_with_password_encrypts_or_fails() {
+    let (_tempdir, dir) = testdir().unwrap();
+    fs::write(dir.join("in.txt"), "secret").unwrap();
+
+    for archive in ["out.zip", "out.7z"] {
+        crate::utils::cargo_bin()
+            .args(["compress", "in.txt", archive, "--password", "pw"])
+            .current_dir(dir)
+            .assert()
+            .success();
+        crate::utils::cargo_bin()
+            .args(["decompress", archive, "-d", &format!("{archive}-plain")])
+            .current_dir(dir)
+            .assert()
+            .failure();
+        crate::utils::cargo_bin()
+            .args([
+                "decompress",
+                archive,
+                "-d",
+                &format!("{archive}-out"),
+                "--password",
+                "pw",
+            ])
+            .current_dir(dir)
+            .assert()
+            .success();
+        let out = dir.join(format!("{archive}-out"));
+        assert_eq!("secret", fs::read_to_string(out.join("in.txt")).unwrap());
+    }
+
+    crate::utils::cargo_bin()
+        .args(["compress", "in.txt", "out.tar.gz", "--password", "pw"])
+        .current_dir(dir)
+        .assert()
+        .failure();
+    assert!(!dir.join("out.tar.gz").exists());
+
+    // The environment variable only serves decompress and list
+    crate::utils::cargo_bin()
+        .args(["compress", "in.txt", "out.tar.gz"])
+        .env("OUCH_PASSWORD", "pw")
+        .current_dir(dir)
+        .assert()
+        .success();
+
+    // An empty password protects nothing
+    crate::utils::cargo_bin()
+        .args(["compress", "in.txt", "empty.zip", "--password", ""])
+        .current_dir(dir)
+        .assert()
+        .failure();
+    assert!(!dir.join("empty.zip").exists());
+
+    // The compress variable encrypts like --password
+    crate::utils::cargo_bin()
+        .args(["compress", "in.txt", "env.zip"])
+        .env("OUCH_COMPRESS_PASSWORD", "pw")
+        .current_dir(dir)
+        .assert()
+        .success();
+    crate::utils::cargo_bin()
+        .args(["decompress", "env.zip", "-d", "env-plain"])
+        .current_dir(dir)
+        .assert()
+        .failure();
+}
+
 /// Compressing onto an existing directory name must fail and leave that
 /// directory and its contents intact, never delete it.
 #[test]
