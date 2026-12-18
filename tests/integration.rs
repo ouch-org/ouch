@@ -1070,6 +1070,57 @@ fn sevenz_list_should_not_failed() {
     assert!(res.get_output().stderr.find(b"The format '.7z'").is_some());
 }
 
+fn create_listing_archive(dir: &Path, archive: &str) {
+    let file = dir.join("note.txt");
+    fs::write(&file, b"synthetic archive contents").unwrap();
+    crate::utils::cargo_bin()
+        .args(["compress", "--yes"])
+        .arg(&file)
+        .arg(dir.join(archive))
+        .assert()
+        .success();
+}
+
+fn assert_listing_prompt(dir: &Path, archive: &str, warning: &str) {
+    let assertion = crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["list", archive, "--tree"])
+        .write_stdin("y\n")
+        .assert()
+        .success();
+    let output = assertion.get_output();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(warning), "{stderr}");
+    assert!(stderr.contains("Do you want to list '"), "{stderr}");
+    assert!(!stderr.contains("Do you want to decompress '"), "{stderr}");
+    assert!(output.stdout.find(b"note.txt").is_some());
+}
+
+#[test]
+fn list_with_unrecognized_extension_uses_list_prompt() {
+    let (_tempdir, dir) = testdir().unwrap();
+    create_listing_archive(dir, "archive.zip");
+    let archive = "package.sublime-package";
+    fs::rename(dir.join("archive.zip"), dir.join(archive)).unwrap();
+    assert_listing_prompt(dir, archive, "No recognized extensions in ");
+}
+
+#[test]
+fn list_layered_zip_uses_list_prompt_and_zip_warning() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let archive = "archive.zip.gz";
+    create_listing_archive(dir, archive);
+    assert_listing_prompt(dir, archive, "When chaining '.zip' with other formats");
+}
+
+#[test]
+fn list_layered_sevenz_uses_list_prompt_and_sevenz_warning() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let archive = "archive.7z.gz";
+    create_listing_archive(dir, archive);
+    assert_listing_prompt(dir, archive, "When chaining '.7z' with other formats");
+}
+
 #[test]
 fn list_show_size_displays_uncompressed_sizes() {
     let (_tempdir, root_path) = testdir().unwrap();
