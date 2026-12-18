@@ -252,7 +252,12 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                     };
                     let mut output_path = output_path.to_owned();
 
-                    match check::check_file_signature(path, &extensions, question_policy)? {
+                    match check::check_file_signature(
+                        path,
+                        &extensions,
+                        question_policy,
+                        QuestionAction::Decompression,
+                    )? {
                         CheckFileSignatureControlFlow::HaltProgram => return Ok(()),
                         CheckFileSignatureControlFlow::Continue => {}
                         CheckFileSignatureControlFlow::ChangeToDetectedExtension {
@@ -441,7 +446,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                         _ => extension::extensions_from_path(path)?,
                     };
 
-                    match check::check_file_signature(path, &extensions, question_policy)? {
+                    match check::check_file_signature(path, &extensions, question_policy, QuestionAction::Listing)? {
                         CheckFileSignatureControlFlow::HaltProgram => return Ok(()),
                         CheckFileSignatureControlFlow::Continue => {}
                         CheckFileSignatureControlFlow::ChangeToDetectedExtension { new_extension, .. } => {
