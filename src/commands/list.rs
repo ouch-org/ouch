@@ -87,10 +87,12 @@ pub fn list_archive_contents(
     }
 
     let archive_format = misplaced_archive_format.unwrap_or(formats[0]);
-    let files: Box<dyn Iterator<Item = Result<FileInArchive>>> = match archive_format {
+    // The tar entries iterator borrows the archive, which has to outlive it
+    let mut tar_archive;
+    let files: Box<dyn Iterator<Item = Result<FileInArchive>> + '_> = match archive_format {
         Tar => {
-            let limited = LimitedReader::new(reader);
-            Box::new(crate::archive::tar::list_archive(tar::Archive::new(limited))?)
+            tar_archive = tar::Archive::new(LimitedReader::new(reader));
+            Box::new(crate::archive::tar::list_archive(&mut tar_archive)?)
         }
         Zip => {
             if formats.len() > 1 {

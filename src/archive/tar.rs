@@ -151,8 +151,10 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
     Ok(files_unpacked)
 }
 
-/// List contents of `archive`, returning a vector of archive entries
-pub fn list_archive(mut archive: tar::Archive<impl Read>) -> Result<impl Iterator<Item = Result<FileInArchive>>> {
+/// List contents of `archive`, yielding each entry as soon as its header is read
+pub fn list_archive<R: Read>(
+    archive: &mut tar::Archive<R>,
+) -> Result<impl Iterator<Item = Result<FileInArchive>> + '_> {
     let entries = archive.entries()?.map(|file| {
         let file = file?;
         let path = file.path()?.into_owned();
@@ -161,7 +163,7 @@ pub fn list_archive(mut archive: tar::Archive<impl Read>) -> Result<impl Iterato
         Ok(FileInArchive { path, file_type, size })
     });
 
-    Ok(entries.collect::<Vec<_>>().into_iter())
+    Ok(entries)
 }
 
 fn get_file_type(header: &tar::Header, file: &tar::Entry<impl Read>) -> Result<ListFileType> {
@@ -285,4 +287,62 @@ where
     }
 
     Ok(builder.into_inner()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, io::Cursor, rc::Rc};
+
+    use super::*;
+
+    struct CountingReader<R> {
+        inner: R,
+        bytes_read: Rc<Cell<usize>>,
+    }
+
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.bytes_read.set(self.bytes_read.get() + n);
+            Ok(n)
+        }
+    }
+
+    fn tar_with_file(builder: &mut tar::Builder<Vec<u8>>, name: &str, len: usize) {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(len as u64);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, name, vec![0u8; len].as_slice())
+            .unwrap();
+    }
+
+    #[test]
+    fn list_archive_yields_entries_without_reading_the_whole_archive() {
+        const BIG_FILE_LEN: usize = 8 * 1024 * 1024;
+
+        let mut builder = tar::Builder::new(Vec::new());
+        tar_with_file(&mut builder, "first.txt", 1);
+        tar_with_file(&mut builder, "big.bin", BIG_FILE_LEN);
+        let data = builder.into_inner().unwrap();
+        let total = data.len();
+
+        let bytes_read = Rc::new(Cell::new(0));
+        let reader = CountingReader {
+            inner: Cursor::new(data),
+            bytes_read: Rc::clone(&bytes_read),
+        };
+        let mut archive = tar::Archive::new(reader);
+        let mut files = list_archive(&mut archive).unwrap();
+
+        let first = files.next().unwrap().unwrap();
+        assert_eq!(first.path, Path::new("first.txt"));
+        let read_so_far = bytes_read.get();
+        assert!(read_so_far < total / 2, "read {read_so_far} of {total} bytes");
+
+        let second = files.next().unwrap().unwrap();
+        assert_eq!(second.path, Path::new("big.bin"));
+        assert_eq!(second.size, Some(BIG_FILE_LEN as u64));
+        assert!(files.next().is_none());
+    }
 }
