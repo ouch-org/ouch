@@ -83,7 +83,7 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
                 fs::hard_link(&full_target_path, &dest)?;
                 written = Some(dest);
             }
-            tar::EntryType::Regular | tar::EntryType::GNUSparse => {
+            tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse => {
                 let raw_path = entry.path()?.into_owned();
                 let safe_relpath = validate_entry_path(&raw_path)?;
                 let full_path = output_folder.join(&safe_relpath);
@@ -123,6 +123,11 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
                     // Store the absolute path because the restore loop runs without changing directory.
                     read_only_dirs_and_modes.push((unpacked, mode));
                 }
+            }
+            // Devices and fifos are not extracted so they exist only in the archive
+            tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo => {
+                crate::utils::mark_entry_unextracted();
+                continue;
             }
             _ => continue,
         }

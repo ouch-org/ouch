@@ -2541,6 +2541,87 @@ fn split_7z_archive_with_all_volumes() {
     assert!(volumes.iter().all(|volume| !dir.join(volume).exists()));
 }
 
+// --remove keeps the archive while an entry is skipped and removes it after a full unpack
+#[test]
+fn remove_keeps_archive_with_skipped_entries() {
+    for ext in ["tar", "zip", "7z"] {
+        let (_tempdir, dir) = testdir().unwrap();
+        let archive = format!("a.{ext}");
+        fs::write(dir.join("f"), "new").unwrap();
+        crate::utils::cargo_bin()
+            .args(["compress", "f", &archive])
+            .current_dir(dir)
+            .assert()
+            .success();
+        fs::create_dir(dir.join("out")).unwrap();
+        fs::write(dir.join("out/f"), "old").unwrap();
+
+        // Merge the folder and skip the file that is already there
+        crate::utils::cargo_bin()
+            .args(["decompress", &archive, "-d", "out", "--remove"])
+            .current_dir(dir)
+            .write_stdin("m\ns\n")
+            .assert()
+            .success();
+        assert!(dir.join(&archive).exists(), "{ext} removed after a skip");
+        assert_eq!("old", fs::read_to_string(dir.join("out/f")).unwrap());
+
+        crate::utils::cargo_bin()
+            .args(["decompress", &archive, "-d", "full", "--remove"])
+            .current_dir(dir)
+            .assert()
+            .success();
+        assert!(!dir.join(&archive).exists(), "{ext} kept after a full unpack");
+    }
+}
+
+// --remove keeps a zip whose entry was refused as unsafe
+#[test]
+fn remove_keeps_archive_with_unsafe_entries() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(dir.join("a.zip")).unwrap());
+    for name in ["../escape", "safe"] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"data").unwrap();
+    }
+    zip.finish().unwrap();
+
+    crate::utils::cargo_bin()
+        .args(["decompress", "a.zip", "-d", "out", "--remove"])
+        .current_dir(dir)
+        .assert()
+        .success();
+    assert!(dir.join("a.zip").exists());
+    assert!(!dir.join("escape").exists());
+    assert!(dir.join("out/safe").exists());
+}
+
+// --remove keeps a tar with a fifo
+#[test]
+fn remove_handles_special_tar_entries() {
+    let (_tempdir, dir) = testdir().unwrap();
+    for (name, entry_type, data, kept) in [
+        ("fifo.tar", tar::EntryType::Fifo, &b""[..], true),
+        ("global.tar", tar::EntryType::XGlobalHeader, &b""[..], false),
+    ] {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(entry_type);
+        header.set_size(data.len() as u64);
+        builder
+            .append_data(&mut header, name.replace(".tar", ""), data)
+            .unwrap();
+        fs::write(dir.join(name), builder.into_inner().unwrap()).unwrap();
+
+        crate::utils::cargo_bin()
+            .args(["decompress", name, "--here", "--remove"])
+            .current_dir(dir)
+            .assert()
+            .success();
+        assert_eq!(kept, dir.join(name).exists(), "{name}");
+    }
+}
+
 // Extraction must replace a symlink in the output folder instead of writing through it
 #[cfg(unix)]
 #[test]
