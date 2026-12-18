@@ -117,6 +117,17 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             )?;
             check::check_archive_formats_position(&formats, &output_path)?;
 
+            let output_is_input = output_path
+                .canonicalize()
+                .is_ok_and(|out| files.iter().any(|f| f.canonicalize().is_ok_and(|f| f == out)));
+            if output_is_input {
+                return Err(
+                    FinalError::with_title(format!("Cannot compress to {}", PathFmt(&output_path)))
+                        .detail("The output file is also one of the files to compress")
+                        .into(),
+                );
+            }
+
             let password = password_bytes(password.as_deref())?;
             // Refuse before the output exists, an unencrypted archive must never look encrypted
             if let Some(password) = password {

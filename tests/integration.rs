@@ -2491,3 +2491,20 @@ fn extraction_never_writes_through_a_symlink_in_the_output_folder() {
         assert_eq!(0, fs::read_dir(outside.join("sub")).unwrap().count(), "{format}");
     }
 }
+
+// Compressing onto one of the inputs must not overwrite it.
+#[test]
+fn compress_output_is_input_keeps_file() {
+    let (_tempdir, dir) = testdir().unwrap();
+
+    fs::write(dir.join("in.tar"), "precious").unwrap();
+
+    crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["compress", "--yes", "in.tar", "in.tar"])
+        .assert()
+        .failure()
+        .code(1);
+
+    assert_eq!("precious", fs::read_to_string(dir.join("in.tar")).unwrap());
+}
