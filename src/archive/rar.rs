@@ -47,6 +47,7 @@ fn move_into_place(root: &Path, dir: &Path, output_folder: &Path, question_polic
 
         if fs::symlink_metadata(&source)?.is_dir() {
             create_dir_inside_root(output_folder, &dest)?;
+            info!("Directory {} created", PathFmt(&dest));
             files_unpacked += 1 + move_into_place(root, &source, output_folder, question_policy)?;
         } else if let Some(target) = resolve_extraction_conflict(&dest, question_policy)? {
             let target = canonical_dest_inside_root(output_folder, &target)?;
