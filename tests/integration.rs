@@ -15,7 +15,7 @@ use memchr::memmem;
 use parse_display::Display;
 use pretty_assertions::assert_eq;
 use proptest::sample::size_range;
-use rand::{Rng, SeedableRng, rngs::SmallRng};
+use rand::{RngExt, rngs::SmallRng};
 use strum::IntoEnumIterator as _;
 use test_strategy::{Arbitrary, proptest};
 
@@ -156,7 +156,7 @@ fn single_file(
     let after = &dir.join("after");
     write_random_content(
         &mut fs::File::create(before_file).unwrap(),
-        &mut SmallRng::from_os_rng(),
+        &mut rand::make_rng::<SmallRng>(),
     );
     if let Some(level) = level {
         ouch!("-A", "c", "-l", level.to_string(), before_file, archive);
@@ -213,7 +213,7 @@ fn single_file_stdin(
     let after = &dir.join("after");
     write_random_content(
         &mut fs::File::create(before_file).unwrap(),
-        &mut SmallRng::from_os_rng(),
+        &mut rand::make_rng::<SmallRng>(),
     );
     if let Some(level) = level {
         ouch!("-A", "c", "-l", level.to_string(), before_file, archive);
@@ -250,7 +250,7 @@ fn multiple_files(
     fs::create_dir_all(before_dir).unwrap();
     let archive = &dir.join(format!("archive.{}", merge_extensions(ext, &extra_extensions)));
     let after = &dir.join("after");
-    create_random_files(before_dir, depth, &mut SmallRng::from_os_rng());
+    create_random_files(before_dir, depth, &mut rand::make_rng::<SmallRng>());
     ouch!("-A", "c", before_dir, archive);
     ouch!("-A", "d", archive, "-d", after);
     assert_same_directory(before, after, !matches!(ext, DirectoryExtension::Zip));
@@ -267,7 +267,7 @@ fn multiple_files_with_conflict_and_choice_to_merge(
     let before = &dir.join("before");
     let before_dir = &before.join("dir");
     fs::create_dir_all(before_dir).unwrap();
-    create_random_files(before_dir, depth, &mut SmallRng::from_os_rng());
+    create_random_files(before_dir, depth, &mut rand::make_rng::<SmallRng>());
 
     let after = &dir.join("after");
     fs::create_dir_all(after).unwrap();
@@ -302,7 +302,7 @@ fn multiple_files_with_conflict_and_choice_to_not_overwrite(
     let before = &dir.join("before");
     let before_dir = &before.join("dir");
     fs::create_dir_all(before_dir).unwrap();
-    create_random_files(before_dir, depth, &mut SmallRng::from_os_rng());
+    create_random_files(before_dir, depth, &mut rand::make_rng::<SmallRng>());
 
     let after = &dir.join("after");
     let after_dir = &after.join("dir");
@@ -340,12 +340,12 @@ fn multiple_files_with_conflict_and_choice_to_rename(
 
     let src_files_path = root_path.join("src_files");
     fs::create_dir_all(&src_files_path).unwrap();
-    create_n_random_files(5, &src_files_path, &mut SmallRng::from_os_rng());
+    create_n_random_files(5, &src_files_path, &mut rand::make_rng::<SmallRng>());
 
     // Make destiny already filled to force a conflict
     let dest_files_path = root_path.join("dest_files");
     fs::create_dir_all(&dest_files_path).unwrap();
-    create_n_random_files(5, &dest_files_path, &mut SmallRng::from_os_rng());
+    create_n_random_files(5, &dest_files_path, &mut rand::make_rng::<SmallRng>());
 
     let archive = &root_path.join(format!("archive.{}", merge_extensions(ext, &extra_extensions)));
     ouch!("-A", "c", &src_files_path, archive);
@@ -374,16 +374,16 @@ fn multiple_files_with_conflict_and_choice_to_rename_with_already_a_renamed(
 
     let src_files_path = root_path.join("src_files");
     fs::create_dir_all(&src_files_path).unwrap();
-    create_n_random_files(5, &src_files_path, &mut SmallRng::from_os_rng());
+    create_n_random_files(5, &src_files_path, &mut rand::make_rng::<SmallRng>());
 
     // Make destiny already filled and destiny with '_1'
     let dest_files_path = root_path.join("dest_files");
     fs::create_dir_all(&dest_files_path).unwrap();
-    create_n_random_files(5, &dest_files_path, &mut SmallRng::from_os_rng());
+    create_n_random_files(5, &dest_files_path, &mut rand::make_rng::<SmallRng>());
 
     let dest_files_path_1 = root_path.join("dest_files_1");
     fs::create_dir_all(&dest_files_path_1).unwrap();
-    create_n_random_files(5, &dest_files_path_1, &mut SmallRng::from_os_rng());
+    create_n_random_files(5, &dest_files_path_1, &mut rand::make_rng::<SmallRng>());
 
     let archive = &root_path.join(format!("archive.{}", merge_extensions(ext, &extra_extensions)));
     ouch!("-A", "c", &src_files_path, archive);

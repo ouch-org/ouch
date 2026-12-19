@@ -9,7 +9,7 @@ use std::{
 
 use assert_cmd::Command;
 use fs_err as fs;
-use rand::{Rng, RngCore};
+use rand::{Rng, RngExt};
 
 /// Run ouch with the provided arguments, returns [`assert_cmd::Output`]
 #[macro_export]
@@ -100,7 +100,7 @@ pub fn create_files_in(dir: &Path, files: &[&str]) {
 }
 
 /// Write random content to a file
-pub fn write_random_content(file: &mut impl Write, rng: &mut impl RngCore) {
+pub fn write_random_content(file: &mut impl Write, rng: &mut impl Rng) {
     let mut data = vec![0; rng.random_range(0..8192)];
 
     rng.fill_bytes(&mut data);
