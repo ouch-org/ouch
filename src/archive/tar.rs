@@ -173,6 +173,9 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
         }
     }
 
+    // tar stops at the end marker, the rest is read so the decoder checks its checksum
+    io::copy(&mut archive.into_inner(), &mut io::sink())?;
+
     Ok(files_unpacked)
 }
 

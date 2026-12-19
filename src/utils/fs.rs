@@ -40,6 +40,13 @@ pub fn resolve_path_conflict(
     question_policy: QuestionPolicy,
     question_action: QuestionAction,
 ) -> Result<Option<PathBuf>> {
+    // an input is never replaced or used as the output folder
+    if is_input_file(path) {
+        warning!("Skipped {} because it is an input file", PathFmt(path));
+        mark_entry_failed();
+        return Ok(None);
+    }
+
     // a symlink here would send every write behind it out of the output directory
     if fs::symlink_metadata(path).is_ok_and(|md| md.file_type().is_symlink()) {
         // a link cannot be merged into, so only offer rename, overwrite or skip

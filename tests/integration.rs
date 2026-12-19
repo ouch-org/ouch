@@ -2810,3 +2810,48 @@ fn decompress_failed_input_keeps_old_outputs_of_later_inputs() {
 
     assert_eq!("old", fs::read_to_string(dir.join("f.txt")).unwrap());
 }
+
+/// A damaged tar.zst fails and --remove keeps it.
+#[test]
+fn decompress_corrupt_tar_fails_and_keeps_archive() {
+    let (_tempdir, dir) = testdir().unwrap();
+    fs::create_dir(dir.join("src")).unwrap();
+    // Random content keeps the flipped byte inside stored data
+    let data: Vec<u8> = (0..300_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    fs::write(dir.join("src/data.bin"), &data).unwrap();
+    ouch!("c", dir.join("src"), dir.join("a.tar.zst"));
+    let mut archive = fs::read(dir.join("a.tar.zst")).unwrap();
+    let middle = archive.len() / 2;
+    archive[middle] ^= 1;
+    fs::write(dir.join("a.tar.zst"), &archive).unwrap();
+
+    crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["--yes", "decompress", "--remove", "--dir", "out", "a.tar.zst"])
+        .assert()
+        .failure();
+
+    assert!(dir.join("a.tar.zst").exists());
+}
+
+/// Answering overwrite when --format makes the input its own output folder keeps the input.
+#[test]
+fn decompress_with_format_never_replaces_input_with_folder() {
+    let (_tempdir, dir) = testdir().unwrap();
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::write(dir.join("src/f.txt"), "content").unwrap();
+    ouch!("c", dir.join("src/f.txt"), dir.join("a.tar.gz"));
+    fs::rename(dir.join("a.tar.gz"), dir.join("data")).unwrap();
+    let before = fs::read(dir.join("data")).unwrap();
+
+    crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["decompress", "data", "--format", "tar.gz"])
+        .write_stdin("o\n")
+        .assert()
+        .failure();
+
+    assert_eq!(before, fs::read(dir.join("data")).unwrap());
+}
