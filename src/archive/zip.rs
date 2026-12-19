@@ -54,6 +54,7 @@ where
             None => {
                 let name = file.name().unwrap_or_else(|_| String::from_utf8_lossy(file.name_raw()));
                 warning!("skipping entry {} with unsafe name: {}", idx, name);
+                crate::utils::mark_entry_unextracted();
                 continue;
             }
         };

@@ -52,6 +52,7 @@ where
 
             if let Err(e) = validate_dest_inside_root(output_path, &file_path) {
                 warning!("skipping 7z entry {}: {}", PathFmt(&file_path), e);
+                crate::utils::mark_entry_unextracted();
                 return Ok(true);
             }
 

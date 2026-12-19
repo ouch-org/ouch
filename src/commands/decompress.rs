@@ -23,6 +23,7 @@ use crate::{
         io::{ReadSeek, lock_and_flush_output_stdio},
         is_path_stdin, resolve_path_conflict, split_7z_volumes, user_wants_to_continue,
     },
+    warning,
 };
 
 pub struct DecompressOptions<'a> {
@@ -194,6 +195,9 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
         return Ok(());
     };
 
+    // count entries not extracted so --remove only deletes after a full unpack
+    crate::utils::reset_unextracted_entries();
+
     let control_flow = match first_extension {
         Gzip | Bzip | Bzip3 | Lz4 | Lzma | Xz | Lzip | Snappy | Zstd | Brotli => {
             let reader = create_decoder_up_to_first_extension()?;
@@ -351,14 +355,21 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
     }
 
     if !input_is_stdin && options.remove {
-        let inputs = if volumes.is_empty() {
-            vec![options.input_file_path.to_path_buf()]
+        if crate::utils::unextracted_entries() == 0 {
+            let inputs = if volumes.is_empty() {
+                vec![options.input_file_path.to_path_buf()]
+            } else {
+                volumes
+            };
+            for path in &inputs {
+                fs::remove_file(path)?;
+                info!("Removed input file {}", PathFmt(path));
+            }
         } else {
-            volumes
-        };
-        for path in &inputs {
-            fs::remove_file(path)?;
-            info!("Removed input file {}", PathFmt(path));
+            warning!(
+                "Kept input file {} because some entries were not extracted",
+                PathFmt(options.input_file_path)
+            );
         }
     }
 
