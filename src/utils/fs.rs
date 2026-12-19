@@ -63,6 +63,26 @@ pub fn resolve_path_conflict(
     }
 }
 
+thread_local! {
+    // entries not extracted during unpacking on this thread
+    static UNEXTRACTED_ENTRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// clear the not-extracted counter before unpacking an input
+pub fn reset_unextracted_entries() {
+    UNEXTRACTED_ENTRIES.with(|count| count.set(0));
+}
+
+/// record that one entry was not extracted whether skipped or refused as unsafe
+pub fn mark_entry_unextracted() {
+    UNEXTRACTED_ENTRIES.with(|count| count.set(count.get() + 1));
+}
+
+/// entries not extracted since the last reset
+pub fn unextracted_entries() -> u64 {
+    UNEXTRACTED_ENTRIES.with(std::cell::Cell::get)
+}
+
 /// Decide where to extract a file when the path is taken. None means skip it.
 pub fn resolve_extraction_conflict(path: &Path, question_policy: QuestionPolicy) -> Result<Option<PathBuf>> {
     // a directory is merged into, anything else in the way is a conflict
@@ -74,7 +94,10 @@ pub fn resolve_extraction_conflict(path: &Path, question_policy: QuestionPolicy)
 
     // a single file offers rename, overwrite or skip
     match user_wants_to_overwrite(path, question_policy, QuestionAction::Compression)? {
-        FileConflictOperation::Cancel => Ok(None),
+        FileConflictOperation::Cancel => {
+            mark_entry_unextracted();
+            Ok(None)
+        }
         FileConflictOperation::Rename => Ok(Some(find_available_filename_by_renaming(path)?)),
         FileConflictOperation::Overwrite | FileConflictOperation::Merge => {
             // unlink instead of writing through it, the old entry may be a link or a pipe
@@ -414,7 +437,9 @@ pub fn try_infer_format(path: &Path) -> Option<CompressionFormat> {
         buf.starts_with(&[0x4C, 0x5A, 0x49, 0x50])
     }
     fn is_lz4(buf: &[u8]) -> bool {
-        buf.starts_with(&[0x04, 0x22, 0x4D, 0x18])
+        // ref https://github.com/lz4/lz4/blob/dev/doc/lz4_Frame_format.md
+        // Frame magic number 0x184D2204, legacy frame (`lz4 -l`) magic number 0x184C2102
+        buf.starts_with(&[0x04, 0x22, 0x4D, 0x18]) || buf.starts_with(&[0x02, 0x21, 0x4C, 0x18])
     }
     fn is_sz(buf: &[u8]) -> bool {
         buf.starts_with(&[0xFF, 0x06, 0x00, 0x00, 0x73, 0x4E, 0x61, 0x50, 0x70, 0x59])
@@ -573,6 +598,22 @@ mod tests {
         let path = dir.path().join("a.gz");
         std::fs::write(&path, b"\x1f\x8b\x08\x00rest").unwrap();
         assert_eq!(try_infer_format(&path), Some(CompressionFormat::Gzip));
+    }
+
+    #[test]
+    fn try_infer_format_recognizes_lz4_magic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.lz4");
+        std::fs::write(&path, b"\x04\x22\x4d\x18rest").unwrap();
+        assert_eq!(try_infer_format(&path), Some(CompressionFormat::Lz4));
+    }
+
+    #[test]
+    fn try_infer_format_recognizes_lz4_legacy_magic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.lz4");
+        std::fs::write(&path, b"\x02\x21\x4c\x18rest").unwrap();
+        assert_eq!(try_infer_format(&path), Some(CompressionFormat::Lz4));
     }
 
     #[test]

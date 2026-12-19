@@ -5,9 +5,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::{
     io::{self, prelude::*},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
-use filetime_creation::{FileTime, set_file_mtime};
 use fs_err as fs;
 use is_executable::is_executable;
 use same_file::Handle;
@@ -54,6 +54,7 @@ where
             None => {
                 let name = file.name().unwrap_or_else(|_| String::from_utf8_lossy(file.name_raw()));
                 warning!("skipping entry {} with unsafe name: {}", idx, name);
+                crate::utils::mark_entry_unextracted();
                 continue;
             }
         };
@@ -125,7 +126,7 @@ where
                     {
                         copy_limited_decompression(&mut file, &mut output_file)?;
                     }
-                    set_last_modified_time(&file, file_path)?;
+                    set_last_modified_time(&file, &output_file)?;
                     #[cfg(unix)]
                     unix_set_permissions(file_path, &file)?;
                 }
@@ -196,6 +197,7 @@ pub fn build_archive<W>(
     writer: W,
     file_visibility_policy: FileVisibilityPolicy,
     follow_symlinks: bool,
+    password: Option<&[u8]>,
 ) -> Result<W>
 where
     W: Write + Seek,
@@ -207,6 +209,11 @@ where
     // the format is widely supported and the 20B cost is negligible
     let default_options = zip::write::SimpleFileOptions::default().large_file(true);
     let default_executable_options = default_options.unix_permissions(0o755);
+    // Zip cannot encrypt entry names, only the data of files and symlinks
+    let encrypted = |options: zip::write::SimpleFileOptions| match password {
+        Some(password) => options.with_aes_encryption_bytes(zip::AesMode::Aes256, password),
+        None => options,
+    };
 
     // Vec of any filename that failed the UTF-8 check
     let invalid_unicode_filenames = get_invalid_utf8_paths(input_filenames);
@@ -275,7 +282,7 @@ where
                     // Updated last modified time
                     let last_modified_time = options.last_modified_time(get_last_modified_time(&file));
 
-                    writer.start_file(entry_name, last_modified_time)?;
+                    writer.start_file(entry_name, encrypted(last_modified_time))?;
                     io::copy(&mut file, &mut writer)?;
                 }
                 FileType::Directory => {
@@ -295,7 +302,7 @@ where
                     #[cfg(windows)]
                     let symlink_options = default_options.unix_permissions(0o120777);
 
-                    writer.add_symlink(entry_name, target_name, symlink_options)?;
+                    writer.add_symlink(entry_name, target_name, encrypted(symlink_options))?;
                 }
             }
         }
@@ -348,17 +355,17 @@ fn get_last_modified_time(file: &fs::File) -> DateTime {
         .unwrap_or_default()
 }
 
-fn set_last_modified_time<R: Read>(zip_file: &ZipFile<'_, R>, path: &Path) -> Result<()> {
+fn set_last_modified_time<R: Read>(zip_file: &ZipFile<'_, R>, output_file: &fs::File) -> Result<()> {
     let file_time = zip_file
         .last_modified()
         .and_then(|datetime| PrimitiveDateTime::try_from(datetime).ok())
         .map(|pdt| {
             let offset = local_offset_for(pdt).unwrap_or(UtcOffset::UTC);
-            file_time_from_local_datetime(pdt, offset)
+            system_time_from_local_datetime(pdt, offset)
         });
 
     if let Some(modification_time) = file_time {
-        set_file_mtime(path, modification_time)?;
+        output_file.file().set_modified(modification_time)?;
     }
 
     Ok(())
@@ -383,8 +390,8 @@ fn local_offset_for(datetime: PrimitiveDateTime) -> Option<UtcOffset> {
     Some(offset)
 }
 
-fn file_time_from_local_datetime(datetime: PrimitiveDateTime, offset: UtcOffset) -> FileTime {
-    FileTime::from_unix_time(datetime.assume_offset(offset).unix_timestamp(), 0)
+fn system_time_from_local_datetime(datetime: PrimitiveDateTime, offset: UtcOffset) -> SystemTime {
+    datetime.assume_offset(offset).into()
 }
 
 /// A zip mode without Unix file-type bits isn't a real Unix mode, so its permissions are ignored.
@@ -428,8 +435,11 @@ mod tests {
         let datetime = zip_datetime_from_offset(instant, offset).unwrap();
         assert_eq!(PrimitiveDateTime::try_from(datetime).unwrap(), local);
 
-        let file_time = file_time_from_local_datetime(local, offset);
-        assert_eq!(file_time.unix_seconds(), instant.unix_timestamp());
+        let system_time = system_time_from_local_datetime(local, offset);
+        assert_eq!(
+            OffsetDateTime::from(system_time).unix_timestamp(),
+            instant.unix_timestamp()
+        );
     }
 
     #[test]
@@ -443,7 +453,10 @@ mod tests {
         let datetime = zip_datetime_from_offset(instant, offset).unwrap();
         let local = PrimitiveDateTime::try_from(datetime).unwrap();
         let resolved_offset = local_offset_for(local).unwrap();
-        let file_time = file_time_from_local_datetime(local, resolved_offset);
-        assert_eq!(file_time.unix_seconds(), instant.unix_timestamp());
+        let system_time = system_time_from_local_datetime(local, resolved_offset);
+        assert_eq!(
+            OffsetDateTime::from(system_time).unix_timestamp(),
+            instant.unix_timestamp()
+        );
     }
 }

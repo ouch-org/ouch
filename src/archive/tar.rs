@@ -39,6 +39,13 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
     for entry in archive.entries()? {
         let mut entry = entry?;
 
+        // tar skips names with .. skip them here before an old file is replaced
+        if entry.path()?.components().any(|c| c == std::path::Component::ParentDir) {
+            warning!("Skipped {} because its path contains ..", PathFmt(&entry.path()?));
+            crate::utils::mark_entry_unextracted();
+            continue;
+        }
+
         // Set when the user renamed a file so the log can show the real path.
         let mut written = None;
 
@@ -83,7 +90,7 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
                 fs::hard_link(&full_target_path, &dest)?;
                 written = Some(dest);
             }
-            tar::EntryType::Regular | tar::EntryType::GNUSparse => {
+            tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse => {
                 let raw_path = entry.path()?.into_owned();
                 let safe_relpath = validate_entry_path(&raw_path)?;
                 let full_path = output_folder.join(&safe_relpath);
@@ -123,6 +130,11 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
                     // Store the absolute path because the restore loop runs without changing directory.
                     read_only_dirs_and_modes.push((unpacked, mode));
                 }
+            }
+            // Devices and fifos are not extracted so they exist only in the archive
+            tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo => {
+                crate::utils::mark_entry_unextracted();
+                continue;
             }
             _ => continue,
         }

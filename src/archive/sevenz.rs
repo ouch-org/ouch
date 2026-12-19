@@ -52,11 +52,12 @@ where
 
             if let Err(e) = validate_dest_inside_root(output_path, &file_path) {
                 warning!("skipping 7z entry {}: {}", PathFmt(&file_path), e);
+                crate::utils::mark_entry_unextracted();
                 return Ok(true);
             }
 
             if entry.is_directory() {
-                info!("File {} extracted to {}", entry.name(), PathFmt(&file_path));
+                info!("Directory {} created", PathFmt(&file_path));
                 if let Err(err) = create_dir_inside_root(output_path, &file_path) {
                     conflict_error = Some(err);
                     return Ok(false);
@@ -175,11 +176,22 @@ pub fn build_archive<W>(
     output_path: &Path,
     writer: W,
     file_visibility_policy: FileVisibilityPolicy,
+    password: Option<&[u8]>,
 ) -> Result<W>
 where
     W: Write + Seek,
 {
     let mut writer = sevenz_rust2::ArchiveWriter::new(writer)?;
+    if let Some(password) = password {
+        let password = password.to_str().map_err(|err| Error::InvalidPassword {
+            reason: err.to_string(),
+        })?;
+        // The header with the file names is encrypted too
+        writer.set_content_methods(vec![
+            sevenz_rust2::encoder_options::AesEncoderOptions::new(password.into()).into(),
+            sevenz_rust2::EncoderMethod::LZMA2.into(),
+        ]);
+    }
     let output_handle = Handle::from_path(output_path);
 
     for filename in files {

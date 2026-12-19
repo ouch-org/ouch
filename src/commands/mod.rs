@@ -4,7 +4,7 @@ mod compress;
 mod decompress;
 mod list;
 
-use std::path::PathBuf;
+use std::{ffi::OsStr, path::PathBuf};
 
 use bstr::ByteSlice;
 use decompress::{DecompressOptions, PreparedTarget, prepare_decompress_target};
@@ -17,7 +17,11 @@ use crate::{
     cli::Subcommand,
     commands::{compress::compress_files, decompress::decompress_file, list::list_archive_contents},
     error::{Error, FinalError},
-    extension::{self, parse_format_flag},
+    extension::{
+        self,
+        CompressionFormat::{SevenZip, Zip},
+        parse_format_flag, split_first_compression_format,
+    },
     info, info_accessible,
     list::ListOptions,
     sandbox::{self, SandboxPolicy},
@@ -48,6 +52,17 @@ fn warn_user_about_loading_sevenz_in_memory() {
     eprintln!("{}[WARNING]{}: {SEVENZ_IN_MEMORY_LIMITATION_WARNING}", *ORANGE, *RESET);
 }
 
+/// Convert the password from the command line into bytes, which is what the archive libraries take.
+fn password_bytes(password: Option<&OsStr>) -> Result<Option<&[u8]>> {
+    password
+        .map(|password| {
+            <[u8] as ByteSlice>::from_os_str(password).ok_or_else(|| Error::InvalidPassword {
+                reason: "the password is not valid Unicode".to_string(),
+            })
+        })
+        .transpose()
+}
+
 /// This function checks what command needs to be run and performs A LOT of ahead-of-time checks
 /// to assume everything is OK.
 ///
@@ -66,6 +81,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             fast,
             slow,
             follow_symlinks,
+            password,
         } => {
             // After cleaning, if there are no input files left, exit
             if files.is_empty() {
@@ -100,6 +116,39 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 formats_from_flag.as_deref(),
             )?;
             check::check_archive_formats_position(&formats, &output_path)?;
+
+            let output_is_input = output_path
+                .canonicalize()
+                .is_ok_and(|out| files.iter().any(|f| f.canonicalize().is_ok_and(|f| f == out)));
+            if output_is_input {
+                return Err(
+                    FinalError::with_title(format!("Cannot compress to {}", PathFmt(&output_path)))
+                        .detail("The output file is also one of the files to compress")
+                        .into(),
+                );
+            }
+
+            let password = password_bytes(password.as_deref())?;
+            // Refuse before the output exists, an unencrypted archive must never look encrypted
+            if let Some(password) = password {
+                let format = split_first_compression_format(&formats).0;
+                let reason = if !matches!(format, Zip | SevenZip) {
+                    Some("Only zip and 7z archives can be encrypted")
+                } else if password.is_empty() {
+                    Some("The password is empty")
+                } else if matches!(format, SevenZip) && password.to_str().is_err() {
+                    Some("A 7z password must be valid UTF-8")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    return Err(
+                        FinalError::with_title(format!("Cannot encrypt {}", PathFmt(&output_path)))
+                            .detail(reason)
+                            .into(),
+                    );
+                }
+            }
 
             let (output_file, output_path) = match utils::create_file_or_prompt_on_conflict(
                 &output_path,
@@ -138,6 +187,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 question_policy,
                 file_visibility_policy,
                 level,
+                password,
             );
 
             if let Ok(true) = compress_result {
@@ -177,7 +227,12 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             output_dir,
             here,
             remove,
+            password,
         } => {
+            let password = password_bytes(password.as_deref())?;
+
+            // Later volumes are read through the first one
+            let files = utils::without_later_volumes(files);
             if files.iter().any(|path| is_path_stdin(path)) {
                 utils::io::set_stdin_is_input();
             }
@@ -197,10 +252,23 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 }
             } else {
                 for path in files.iter() {
-                    let (output_path, mut extensions) = extension::separate_known_extensions_from_name(path)?;
+                    // The first volume archive.7z.001 is named like archive.7z when that name is valid
+                    let split_base = extension::split_7z_base(path);
+                    let (output_path, mut extensions) = match split_base
+                        .as_deref()
+                        .map(extension::separate_known_extensions_from_name)
+                    {
+                        Some(Ok(parsed)) => parsed,
+                        _ => extension::separate_known_extensions_from_name(path)?,
+                    };
                     let mut output_path = output_path.to_owned();
 
-                    match check::check_file_signature(path, &extensions, question_policy)? {
+                    match check::check_file_signature(
+                        path,
+                        &extensions,
+                        question_policy,
+                        QuestionAction::Decompression,
+                    )? {
                         CheckFileSignatureControlFlow::HaltProgram => return Ok(()),
                         CheckFileSignatureControlFlow::Continue => {}
                         CheckFileSignatureControlFlow::ChangeToDetectedExtension {
@@ -265,6 +333,9 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 for f in &files {
                     if !is_path_stdin(f) {
                         policy.allow_read(sandbox::canonicalize_for_sandbox(f));
+                    }
+                    for volume in utils::split_7z_volumes(f)? {
+                        policy.allow_read(sandbox::canonicalize_for_sandbox(&volume));
                     }
                 }
 
@@ -342,9 +413,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                             output_dir_was_explicit,
                             here,
                             question_policy,
-                            password: args.password.as_deref().map(|str| {
-                                <[u8] as ByteSlice>::from_os_str(str).expect("convert password to bytes failed")
-                            }),
+                            password,
                             remove,
                             prepared,
                         })
@@ -367,7 +436,11 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             tree,
             show_size,
             depth,
+            password,
         } => {
+            let password = password_bytes(password.as_deref())?;
+            // Later volumes are read through the first one
+            let files = utils::without_later_volumes(files);
             let mut formats = vec![];
 
             if let Some(format) = args.format {
@@ -377,9 +450,14 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 }
             } else {
                 for path in files.iter() {
-                    let mut extensions = extension::extensions_from_path(path)?;
+                    // The first volume archive.7z.001 is named like archive.7z when that name is valid
+                    let split_base = extension::split_7z_base(path);
+                    let mut extensions = match split_base.as_deref().map(extension::extensions_from_path) {
+                        Some(Ok(extensions)) => extensions,
+                        _ => extension::extensions_from_path(path)?,
+                    };
 
-                    match check::check_file_signature(path, &extensions, question_policy)? {
+                    match check::check_file_signature(path, &extensions, question_policy, QuestionAction::Listing)? {
                         CheckFileSignatureControlFlow::HaltProgram => return Ok(()),
                         CheckFileSignatureControlFlow::Continue => {}
                         CheckFileSignatureControlFlow::ChangeToDetectedExtension { new_extension, .. } => {
@@ -428,6 +506,9 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 let mut policy = SandboxPolicy::new();
                 for f in &files {
                     policy.allow_read(sandbox::canonicalize_for_sandbox(f));
+                    for volume in utils::split_7z_volumes(f)? {
+                        policy.allow_read(sandbox::canonicalize_for_sandbox(&volume));
+                    }
                 }
                 if let Some(spill_dir) = &rar_spill_dir {
                     let canon = sandbox::canonicalize_for_sandbox(spill_dir.path());
@@ -464,9 +545,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                     formats,
                     list_options,
                     question_policy,
-                    args.password
-                        .as_deref()
-                        .map(|str| <[u8] as ByteSlice>::from_os_str(str).expect("convert password to bytes failed")),
+                    password,
                     spill.take(),
                 )?;
             }

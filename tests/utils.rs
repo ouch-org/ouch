@@ -9,7 +9,7 @@ use std::{
 
 use assert_cmd::Command;
 use fs_err as fs;
-use rand::{Rng, RngCore};
+use rand::{Rng, RngExt};
 
 /// Run ouch with the provided arguments, returns [`assert_cmd::Output`]
 #[macro_export]
@@ -41,6 +41,8 @@ pub fn cargo_bin_command() -> std::process::Command {
     // Run the whole suite with the sandbox enabled.
     // Clear any inherited OUCH_NO_SANDBOX so a stray value cannot disable it.
     cmd.env_remove("OUCH_NO_SANDBOX");
+    // A compress password from the shell would make tar and other formats fail
+    cmd.env_remove("OUCH_COMPRESS_PASSWORD");
     cmd
 }
 
@@ -48,6 +50,25 @@ pub fn testdir() -> io::Result<(tempfile::TempDir, &'static Path)> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().to_path_buf().into_boxed_path();
     Ok((dir, Box::leak(path)))
+}
+
+/// Compresses `data/file.txt` to a 7z archive split into three volumes for each name.
+pub fn create_split_7z(dir: &Path, names: &[&str]) {
+    fs::create_dir(dir.join("data")).unwrap();
+    fs::write(dir.join("data").join("file.txt"), "split content").unwrap();
+    cargo_bin()
+        .args(["-A", "c"])
+        .arg(dir.join("data"))
+        .arg(dir.join("archive.7z"))
+        .assert()
+        .success();
+    let archive = fs::read(dir.join("archive.7z")).unwrap();
+    fs::remove_file(dir.join("archive.7z")).unwrap();
+    for name in names {
+        for (index, chunk) in archive.chunks(archive.len().div_ceil(3)).enumerate() {
+            fs::write(dir.join(format!("{name}.{:03}", index + 1)), chunk).unwrap();
+        }
+    }
 }
 
 /// Expected mode for `mode` under the current umask, taken from a new directory
@@ -79,7 +100,7 @@ pub fn create_files_in(dir: &Path, files: &[&str]) {
 }
 
 /// Write random content to a file
-pub fn write_random_content(file: &mut impl Write, rng: &mut impl RngCore) {
+pub fn write_random_content(file: &mut impl Write, rng: &mut impl Rng) {
     let mut data = vec![0; rng.random_range(0..8192)];
 
     rng.fill_bytes(&mut data);
