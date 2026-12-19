@@ -18,10 +18,10 @@ use crate::{
     info, info_accessible,
     non_archive::lz4::MultiFrameLz4Decoder,
     utils::{
-        BytesFmt, LZMA_MEMLIMIT_BYTES, LimitedReader, MultiVolumeReader, PathFmt, copy_limited_decompression,
-        file_size,
+        BytesFmt, LZMA_MEMLIMIT_BYTES, LimitedReader, MultiVolumeReader, PathFmt, ask_extraction_conflict,
+        copy_limited_decompression, file_size,
         io::{ReadSeek, lock_and_flush_output_stdio},
-        is_path_stdin, resolve_extraction_conflict, resolve_path_conflict, split_7z_volumes, user_wants_to_continue,
+        is_path_stdin, resolve_path_conflict, split_7z_volumes, user_wants_to_continue,
     },
     warning,
 };
@@ -48,7 +48,12 @@ pub struct DecompressOptions<'a> {
 /// Per-input decision made before the sandbox is applied.
 /// file_name is the single output file for non-archives and None for archives.
 pub enum PreparedTarget {
-    Target { dir: PathBuf, file_name: Option<OsString> },
+    /// `replace` is set when an existing single file must be removed before writing
+    Target {
+        dir: PathBuf,
+        file_name: Option<OsString>,
+        replace: bool,
+    },
     Cancelled,
 }
 
@@ -105,6 +110,7 @@ pub fn prepare_decompress_target(
         return Ok(PreparedTarget::Target {
             dir: resolved,
             file_name: None,
+            replace: false,
         });
     }
     single_file_target(&resolved, output_file_path, question_policy, claimed_targets)
@@ -118,7 +124,7 @@ fn single_file_target(
     claimed_targets: &mut HashSet<PathBuf>,
 ) -> Result<PreparedTarget> {
     let path = dir.join(output_file_path.file_name().unwrap_or_default());
-    let Some(path) = resolve_extraction_conflict(&path, question_policy)? else {
+    let Some((path, replace)) = ask_extraction_conflict(&path, question_policy)? else {
         return Ok(PreparedTarget::Cancelled);
     };
     if !claimed_targets.insert(path.clone()) {
@@ -126,11 +132,13 @@ fn single_file_target(
             "Skipped {} because another input decompresses to the same file",
             PathFmt(&path)
         );
+        crate::utils::mark_entry_failed();
         return Ok(PreparedTarget::Cancelled);
     }
     Ok(PreparedTarget::Target {
         dir: dir.to_path_buf(),
         file_name: path.file_name().map(ToOwned::to_owned),
+        replace,
     })
 }
 
@@ -197,7 +205,12 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
     };
 
     // Return early on a cancelled target
-    let PreparedTarget::Target { dir, file_name } = options.prepared else {
+    let PreparedTarget::Target {
+        dir,
+        file_name,
+        replace,
+    } = options.prepared
+    else {
         return Ok(());
     };
 
@@ -217,6 +230,13 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
             };
 
             let final_output_path = dir.join(file_name);
+            // The old file is removed only now so a run that stops before this input keeps it
+            if replace
+                && let Err(err) = fs::remove_file(&final_output_path)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                return Err(err.into());
+            }
             // create_new fails instead of writing through a link or over a file another input wrote
             let mut writer = fs::OpenOptions::new()
                 .write(true)

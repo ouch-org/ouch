@@ -5,7 +5,10 @@ use std::{
     env,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use fs_err::{self as fs, PathExt};
@@ -85,6 +88,19 @@ pub fn unextracted_entries() -> u64 {
     UNEXTRACTED_ENTRIES.with(std::cell::Cell::get)
 }
 
+static ENTRY_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Count an entry ouch could not extract and make the run exit with an error
+pub fn mark_entry_failed() {
+    mark_entry_unextracted();
+    ENTRY_FAILED.store(true, Ordering::Relaxed);
+}
+
+/// Whether an entry could not be extracted during this run
+pub fn entry_failed() -> bool {
+    ENTRY_FAILED.load(Ordering::Relaxed)
+}
+
 static INPUT_FILES: OnceLock<Vec<PathBuf>> = OnceLock::new();
 
 /// Remember the input files to keep any output from replacing one of them.
@@ -105,13 +121,25 @@ fn is_input_file(path: &Path) -> bool {
 
 /// Decide where to extract a file when the path is taken. None means skip it.
 pub fn resolve_extraction_conflict(path: &Path, question_policy: QuestionPolicy) -> Result<Option<PathBuf>> {
+    let Some((path, replace)) = ask_extraction_conflict(path, question_policy)? else {
+        return Ok(None);
+    };
+    if replace {
+        // unlink instead of writing through it, the old entry may be a link or a pipe
+        fs::remove_file(&path)?;
+    }
+    Ok(Some(path))
+}
+
+/// Like resolve_extraction_conflict but returns whether the old entry must be removed instead of removing it
+pub fn ask_extraction_conflict(path: &Path, question_policy: QuestionPolicy) -> Result<Option<(PathBuf, bool)>> {
     // a directory is merged into, anything else in the way is a conflict
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => return Ok(Some(path.to_path_buf())),
-        Err(_) => return Ok(Some(path.to_path_buf())),
+        Ok(metadata) if metadata.is_dir() => return Ok(Some((path.to_path_buf(), false))),
+        Err(_) => return Ok(Some((path.to_path_buf(), false))),
         Ok(metadata) if metadata.is_file() && is_input_file(path) => {
             warning!("Skipped {} because it is an input file", PathFmt(path));
-            mark_entry_unextracted();
+            mark_entry_failed();
             return Ok(None);
         }
         Ok(_) => {}
@@ -123,12 +151,8 @@ pub fn resolve_extraction_conflict(path: &Path, question_policy: QuestionPolicy)
             mark_entry_unextracted();
             Ok(None)
         }
-        FileConflictOperation::Rename => Ok(Some(find_available_filename_by_renaming(path)?)),
-        FileConflictOperation::Overwrite | FileConflictOperation::Merge => {
-            // unlink instead of writing through it, the old entry may be a link or a pipe
-            fs::remove_file(path)?;
-            Ok(Some(path.to_path_buf()))
-        }
+        FileConflictOperation::Rename => Ok(Some((find_available_filename_by_renaming(path)?, false))),
+        FileConflictOperation::Overwrite | FileConflictOperation::Merge => Ok(Some((path.to_path_buf(), true))),
     }
 }
 

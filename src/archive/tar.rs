@@ -55,7 +55,7 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
                 "Skipped {} because PAX sparse files are not supported",
                 PathFmt(&entry.path()?)
             );
-            crate::utils::mark_entry_unextracted();
+            crate::utils::mark_entry_failed();
             continue;
         }
 

@@ -2731,7 +2731,7 @@ fn decompress_single_file_overwrite_keeps_hard_link_target() {
     assert_eq!("new", fs::read_to_string(dir.join("f.txt")).unwrap());
 }
 
-/// An entry named like an input is skipped and --remove keeps the archive.
+/// An entry named like an input is skipped, the run fails and --remove keeps the archive.
 #[test]
 fn decompress_entry_never_replaces_input() {
     for format in ["tar", "zip", "7z"] {
@@ -2746,7 +2746,7 @@ fn decompress_entry_never_replaces_input() {
             .current_dir(dir)
             .args(["--yes", "decompress", "--here", "--remove", &name])
             .assert()
-            .success();
+            .failure();
 
         assert_eq!(before, fs::read(dir.join(&name)).unwrap(), "{format}");
     }
@@ -2775,7 +2775,7 @@ fn decompress_archives_into_one_folder_keep_each_other() {
     }
 }
 
-/// Decompressing with --format into the input folder never replaces the input.
+/// Decompressing with --format into the input folder fails instead of replacing the input.
 #[test]
 fn decompress_with_format_keeps_input() {
     let (_tempdir, dir) = testdir().unwrap();
@@ -2788,7 +2788,25 @@ fn decompress_with_format_keeps_input() {
         .current_dir(dir)
         .args(["--yes", "decompress", "--here", "--format", "gz", "x"])
         .assert()
-        .success();
+        .failure();
 
     assert_eq!(before, fs::read(dir.join("x")).unwrap());
+}
+
+/// With --yes an old output is only replaced when its own input is decompressed.
+#[test]
+fn decompress_failed_input_keeps_old_outputs_of_later_inputs() {
+    let (_tempdir, dir) = testdir().unwrap();
+    fs::write(dir.join("f.txt"), "new").unwrap();
+    ouch!("c", dir.join("f.txt"), dir.join("f.txt.gz"));
+    fs::write(dir.join("f.txt"), "old").unwrap();
+    fs::write(dir.join("a.gz"), "not gzip").unwrap();
+
+    crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["--yes", "--threads", "1", "decompress", "a.gz", "f.txt.gz", "--here"])
+        .assert()
+        .failure();
+
+    assert_eq!("old", fs::read_to_string(dir.join("f.txt")).unwrap());
 }
