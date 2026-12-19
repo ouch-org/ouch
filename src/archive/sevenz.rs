@@ -113,9 +113,16 @@ where
                 // Surface mtime-set failures as warnings so users know timestamps weren't preserved
                 if let Err(e) = ft::set_file_handle_times(
                     writer.get_ref().file(),
-                    Some(ft::FileTime::from_system_time(entry.access_date().into())),
-                    Some(ft::FileTime::from_system_time(entry.last_modified_date().into())),
-                    Some(ft::FileTime::from_system_time(entry.creation_date().into())),
+                    // A time the archive does not store is left unchanged
+                    entry
+                        .has_access_date
+                        .then(|| ft::FileTime::from_system_time(entry.access_date().into())),
+                    entry
+                        .has_last_modified_date
+                        .then(|| ft::FileTime::from_system_time(entry.last_modified_date().into())),
+                    entry
+                        .has_creation_date
+                        .then(|| ft::FileTime::from_system_time(entry.creation_date().into())),
                 ) {
                     warning!("could not set timestamps on {}: {e}", PathFmt(&dest));
                 }
