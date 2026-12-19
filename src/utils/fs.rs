@@ -261,8 +261,8 @@ pub fn canonical_dest_inside_root(root: &Path, dest: &Path) -> Result<PathBuf> {
     Ok(canon_parent.join(file_name))
 }
 
-/// LZMA/XZ dictionary memory cap (256 MiB). Bounds malformed-stream allocations
-pub const LZMA_MEMLIMIT_BYTES: u32 = 256 * 1024 * 1024;
+/// LZMA dictionary memory cap of 256 MiB in KiB as lzma-rust2 expects it
+pub const LZMA_MEMLIMIT_KB: u32 = 256 * 1024;
 
 pub fn max_decompressed_bytes() -> u64 {
     env::var("OUCH_MAX_DECOMPRESSED_BYTES")
@@ -457,6 +457,11 @@ pub fn try_infer_format(path: &Path) -> Option<CompressionFormat> {
     }
     fn is_sevenz(buf: &[u8]) -> bool {
         buf.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])
+    }
+
+    // Reading a pipe or fifo here would take data the real read needs
+    if !path.is_file() {
+        return None;
     }
 
     let buf = {

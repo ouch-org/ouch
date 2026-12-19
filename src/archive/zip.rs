@@ -74,8 +74,7 @@ where
 
                 if is_symlink {
                     // Symlink targets are arbitrary bytes on Unix, not guaranteed UTF-8; read as bytes.
-                    let mut target_bytes = Vec::new();
-                    file.read_to_end(&mut target_bytes)?;
+                    let target_bytes = read_symlink_target(&mut file)?;
                     let target = symlink_target_from_bytes(&target_bytes);
 
                     validate_symlink_target(&relpath, &target)?;
@@ -102,8 +101,7 @@ where
 
                 if is_symlink {
                     // Symlink targets are arbitrary bytes on Unix, not guaranteed UTF-8; read as bytes.
-                    let mut target_bytes = Vec::new();
-                    file.read_to_end(&mut target_bytes)?;
+                    let target_bytes = read_symlink_target(&mut file)?;
                     let target = symlink_target_from_bytes(&target_bytes);
 
                     validate_symlink_target(&relpath, &target)?;
@@ -174,12 +172,8 @@ where
         } else if let Some(target) = file
             .unix_mode()
             .filter(|mode| mode & 0o170000 == 0o120000)
-            .and_then(|_| {
-                let mut s = Vec::new();
-                file.read_to_end(&mut s)
-                    .ok()
-                    .map(|_| PathBuf::from(String::from_utf8_lossy(&s).into_owned()))
-            })
+            .and_then(|_| read_symlink_target(&mut file).ok())
+            .map(|s| PathBuf::from(String::from_utf8_lossy(&s).into_owned()))
         {
             ListFileType::Symlink { target }
         } else {
@@ -417,6 +411,17 @@ fn zip_non_utf8_error<'a>(path: &'a Path) -> impl Fn() -> FinalError + 'a {
         FinalError::with_title("Zip requires that all paths are valid UTF-8")
             .detail(format!("File {} has a non-UTF-8 path", PathFmt(path)))
     }
+}
+
+/// Read a symlink target, longer targets cannot exist and would only fill memory
+fn read_symlink_target(file: &mut impl Read) -> io::Result<Vec<u8>> {
+    const MAX_TARGET_LEN: u64 = 4096;
+    let mut target = Vec::new();
+    file.take(MAX_TARGET_LEN + 1).read_to_end(&mut target)?;
+    if target.len() as u64 > MAX_TARGET_LEN {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "symlink target is too long"));
+    }
+    Ok(target)
 }
 
 #[cfg(test)]

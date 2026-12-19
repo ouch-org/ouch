@@ -107,16 +107,19 @@ where
             Ok(true) // Always proceed
         };
 
+    // A memory cap makes the library stream each block instead of decoding it whole into memory
+    let limits = sevenz_rust2::ExtractLimits::new().max_memory_kb(4 * 1024 * 1024);
     let result = match password {
-        Some(password) => sevenz_rust2::decompress_with_extract_fn_and_password(
+        Some(password) => sevenz_rust2::decompress_with_extract_fn_password_and_limits(
             reader,
             output_path,
             sevenz_rust2::Password::from(password.to_str().map_err(|err| Error::InvalidPassword {
                 reason: err.to_string(),
             })?),
+            limits,
             entry_extract_fn,
         ),
-        None => sevenz_rust2::decompress_with_extract_fn(reader, output_path, entry_extract_fn),
+        None => sevenz_rust2::decompress_with_extract_fn_and_limits(reader, output_path, limits, entry_extract_fn),
     };
 
     // Report the prompt failure instead of the library error it caused.
@@ -129,14 +132,21 @@ where
 }
 
 /// List contents of `archive_path`, returning a vector of archive entries
-pub fn list_archive<R>(reader: R, password: Option<&[u8]>) -> Result<impl Iterator<Item = Result<FileInArchive>>>
+pub fn list_archive<R>(mut reader: R, password: Option<&[u8]>) -> Result<impl Iterator<Item = Result<FileInArchive>>>
 where
     R: Read + Seek,
 {
-    let mut files = Vec::new();
+    let password = match password {
+        Some(password) => sevenz_rust2::Password::from(password.to_str().map_err(|err| Error::InvalidPassword {
+            reason: err.to_string(),
+        })?),
+        None => sevenz_rust2::Password::empty(),
+    };
+    // The headers hold every entry so nothing is decompressed or written
+    let archive = sevenz_rust2::Archive::read(&mut reader, &password)?;
 
-    let entry_extract_fn = |entry: &ArchiveEntry, _: &mut dyn Read, _: &PathBuf| {
-        files.push(Ok(FileInArchive {
+    let files = archive.files.into_iter().map(|entry| {
+        Ok(FileInArchive {
             path: entry.name().into(),
             file_type: if entry.is_directory() {
                 ListFileType::Directory
@@ -144,31 +154,9 @@ where
                 ListFileType::File
             },
             size: Some(entry.size()),
-        }));
-        Ok(true)
-    };
-
-    match password {
-        Some(password) => {
-            let password = match password.to_str() {
-                Ok(p) => p,
-                Err(err) => {
-                    return Err(Error::InvalidPassword {
-                        reason: err.to_string(),
-                    });
-                }
-            };
-            sevenz_rust2::decompress_with_extract_fn_and_password(
-                reader,
-                ".",
-                sevenz_rust2::Password::from(password),
-                entry_extract_fn,
-            )?;
-        }
-        None => sevenz_rust2::decompress_with_extract_fn(reader, ".", entry_extract_fn)?,
-    }
-
-    Ok(files.into_iter())
+        })
+    });
+    Ok(files.collect::<Vec<_>>().into_iter())
 }
 
 pub fn build_archive<W>(
