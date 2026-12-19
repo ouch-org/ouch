@@ -223,7 +223,12 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
             };
             #[cfg(not(unix))]
             let mut writer = fs::File::create(&final_output_path)?;
-            io::copy(&mut reader, &mut writer)?;
+            if let Err(err) = io::copy(&mut reader, &mut writer) {
+                // Do not leave a truncated output file behind
+                drop(writer);
+                let _ = fs::remove_file(&final_output_path);
+                return Err(err.into());
+            }
             ControlFlow::Continue(DecompressionSummary::NonArchive {
                 output_path: final_output_path,
             })
