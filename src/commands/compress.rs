@@ -42,6 +42,22 @@ pub fn compress_files(
     level: Option<i16>,
     password: Option<&[u8]>,
 ) -> Result<bool> {
+    // The output gets its final mode before any data is written
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // A single compressed file keeps the exact mode of its input without special bits
+        let mode = match extensions[0].is_archive() {
+            true => 0o666 & !*crate::UMASK,
+            false => fs::metadata(&files[0])?.permissions().mode() & 0o777,
+        };
+        // Devices and pipes keep their mode
+        if output_file.metadata()?.is_file() {
+            output_file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
+    }
+
     // If the input files contain a directory, then the total size will be underestimated
     let file_writer = BufWriter::with_capacity(BUFFER_CAPACITY, output_file);
 
