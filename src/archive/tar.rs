@@ -48,7 +48,14 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
         // Set when the user renamed a file so the log can show the real path.
         let mut written = None;
 
-        match entry.header().entry_type() {
+        // Old headers mark a folder with a trailing slash like GNU tar and the tar crate read it
+        let is_old_dir = entry.header().as_ustar().is_none() && entry.path_bytes().ends_with(b"/");
+        let kind = match entry.header().entry_type() {
+            tar::EntryType::Regular if is_old_dir => tar::EntryType::Directory,
+            kind => kind,
+        };
+
+        match kind {
             tar::EntryType::Symlink => {
                 let raw_path = entry.path()?.into_owned();
                 let safe_relpath = validate_entry_path(&raw_path)?;
@@ -182,7 +189,13 @@ fn write_file(entry: &mut tar::Entry<impl Read>, dest: &Path) -> Result<()> {
 }
 
 fn unix_time(secs: u64) -> Option<SystemTime> {
-    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+    // Times before 1970 are stored as negative numbers
+    let secs = secs as i64;
+    let duration = Duration::from_secs(secs.unsigned_abs());
+    match secs >= 0 {
+        true => SystemTime::UNIX_EPOCH.checked_add(duration),
+        false => SystemTime::UNIX_EPOCH.checked_sub(duration),
+    }
 }
 
 fn get_file_type(header: &tar::Header, file: &tar::Entry<impl Read>) -> Result<ListFileType> {

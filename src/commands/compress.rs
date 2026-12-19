@@ -52,7 +52,10 @@ pub fn compress_files(
             true => 0o666 & !*crate::UMASK,
             false => fs::metadata(&files[0])?.permissions().mode() & 0o777,
         };
-        output_file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        // Devices and pipes keep their mode
+        if output_file.metadata()?.is_file() {
+            output_file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
     }
 
     // If the input files contain a directory, then the total size will be underestimated

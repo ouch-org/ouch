@@ -60,7 +60,8 @@ where
             if entry.is_directory() {
                 info!("Directory {} created", PathFmt(&file_path));
                 let mtime = entry.has_last_modified_date.then(|| entry.last_modified_date().into());
-                if let Err(err) = dirs.create(&file_path, unix_mode(entry), mtime) {
+                let mode = unix_mode(entry).filter(|mode| mode & 0o170000 == 0o040000);
+                if let Err(err) = dirs.create(&file_path, mode, mtime) {
                     conflict_error = Some(err);
                     return Ok(false);
                 }
