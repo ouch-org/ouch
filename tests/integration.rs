@@ -2689,3 +2689,172 @@ fn compress_output_is_input_keeps_file() {
 
     assert_eq!("precious", fs::read_to_string(dir.join("in.tar")).unwrap());
 }
+
+/// Concatenated xz, zstd and lzip streams are fully decompressed
+#[test]
+fn decompress_concatenated_xz_zstd_and_lzip_streams() {
+    test_concatenated_streams("xz", |data| {
+        let mut encoder = lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::default()).unwrap();
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    });
+    test_concatenated_streams("zst", |data| zstd::encode_all(data, 0).unwrap());
+    test_concatenated_streams("lz", |data| {
+        let mut encoder = lzma_rust2::LzipWriter::new(Vec::new(), lzma_rust2::LzipOptions::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    });
+}
+
+/// A truncated input fails and --remove keeps it
+#[test]
+fn truncated_input_fails_and_is_kept_with_remove() {
+    let (_tempdir, dir) = testdir().unwrap();
+    // Badly compressible content makes the cut remove real data
+    let data: Vec<u8> = (0..200_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    fs::write(dir.join("data"), data).unwrap();
+
+    for format in [
+        "gz", "xz", "zst", "bz2", "lz4", "sz", "br", "lz", "lzma", "tar", "tar.gz", "zip", "7z",
+    ] {
+        let archive = dir.join(format!("data.{format}"));
+        crate::utils::cargo_bin()
+            .current_dir(dir)
+            .args(["compress", "data"])
+            .arg(&archive)
+            .assert()
+            .success();
+        let bytes = fs::read(&archive).unwrap();
+        fs::write(&archive, &bytes[..bytes.len() * 2 / 3]).unwrap();
+
+        crate::utils::cargo_bin()
+            .current_dir(dir)
+            .args(["--yes", "decompress", "--remove", "-d", &format!("out-{format}")])
+            .arg(&archive)
+            .assert()
+            .failure();
+        assert!(archive.exists(), "{format}");
+    }
+}
+
+/// Append a tar entry without the path checks of the tar crate
+fn append_raw_tar_entry(builder: &mut tar::Builder<Vec<u8>>, name: &str, kind: tar::EntryType, link: &str) {
+    let data: &[u8] = if kind == tar::EntryType::Regular { b"evil" } else { b"" };
+    let mut header = tar::Header::new_gnu();
+    header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+    header.as_old_mut().linkname[..link.len()].copy_from_slice(link.as_bytes());
+    header.set_entry_type(kind);
+    header.set_mode(0o644);
+    header.set_size(data.len() as u64);
+    header.set_cksum();
+    builder.append(&header, data).unwrap();
+}
+
+/// Entries cannot write outside the output folder through a path or a link from the archive
+#[cfg(unix)]
+#[test]
+fn extraction_never_escapes_the_output_folder() {
+    use tar::EntryType::{Link, Regular, Symlink};
+
+    let (_tempdir, dir) = testdir().unwrap();
+    let outside_dir = dir.join("outside");
+    fs::create_dir(&outside_dir).unwrap();
+    fs::write(outside_dir.join("secret"), "secret").unwrap();
+    let outside = outside_dir.to_str().unwrap();
+    let secret = format!("{outside}/secret");
+    let evil = format!("{outside}/evil");
+
+    let cases = [
+        // A symlink from the archive and a file written through it
+        vec![("link", Symlink, outside), ("link/evil", Regular, "")],
+        vec![("link", Symlink, "../outside"), ("link/evil", Regular, "")],
+        // A hard link to a file outside and data written over it
+        vec![("hard", Link, "../outside/secret"), ("hard", Regular, "")],
+        vec![("hard", Link, secret.as_str()), ("hard", Regular, "")],
+        vec![(evil.as_str(), Regular, "")],
+        vec![("sub/../../outside/evil", Regular, "")],
+    ];
+    let mut archives = Vec::new();
+    for (i, case) in cases.iter().enumerate() {
+        let mut builder = tar::Builder::new(Vec::new());
+        for &(name, kind, link) in case {
+            append_raw_tar_entry(&mut builder, name, kind, link);
+        }
+        let archive = dir.join(format!("case{i}.tar"));
+        fs::write(&archive, builder.into_inner().unwrap()).unwrap();
+        archives.push(archive);
+    }
+    let archive = dir.join("case.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    zip.add_symlink("link", "../outside", options).unwrap();
+    zip.start_file("link/evil", options).unwrap();
+    zip.write_all(b"evil").unwrap();
+    zip.finish().unwrap();
+    archives.push(archive);
+
+    for (i, archive) in archives.iter().enumerate() {
+        // Without the sandbox the checks of ouch itself are tested, a refused entry may fail the run
+        let _ = crate::utils::cargo_bin_command()
+            .args(["--no-sandbox", "--yes", "decompress"])
+            .arg(archive)
+            .arg("--dir")
+            .arg(dir.join(format!("out{i}")))
+            .status()
+            .unwrap();
+        assert_eq!("secret", fs::read_to_string(outside_dir.join("secret")).unwrap(), "{i}");
+        assert_eq!(1, fs::read_dir(&outside_dir).unwrap().count(), "{i}");
+    }
+}
+
+/// A tar entry with .. is skipped, the old file stays and --remove keeps the archive
+#[test]
+fn tar_entry_with_dotdot_keeps_old_file_and_archive() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let mut builder = tar::Builder::new(Vec::new());
+    append_raw_tar_entry(&mut builder, "sub/../file", tar::EntryType::Regular, "");
+    fs::write(dir.join("a.tar"), builder.into_inner().unwrap()).unwrap();
+    fs::create_dir(dir.join("out")).unwrap();
+    fs::write(dir.join("out").join("file"), "old").unwrap();
+
+    crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["--yes", "decompress", "a.tar", "-d", "out", "--remove"])
+        .assert()
+        .success();
+    assert_eq!("old", fs::read_to_string(dir.join("out").join("file")).unwrap());
+    assert!(dir.join("a.tar").exists());
+}
+
+/// Paths longer than the 100 and 255 byte limits of tar headers survive a round trip
+#[cfg(unix)]
+#[test]
+fn long_paths_round_trip() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let top = "d".repeat(120);
+    let file = Path::new(&top).join("e".repeat(120)).join("n".repeat(200));
+    fs::create_dir_all(dir.join(file.parent().unwrap())).unwrap();
+    fs::write(dir.join(&file), "long").unwrap();
+
+    for format in ["tar", "zip", "7z"] {
+        let archive = dir.join(format!("long.{format}"));
+        crate::utils::cargo_bin()
+            .current_dir(dir)
+            .arg("compress")
+            .arg(&top)
+            .arg(&archive)
+            .assert()
+            .success();
+        let out = dir.join(format!("out-{format}"));
+        crate::utils::cargo_bin()
+            .arg("decompress")
+            .arg(&archive)
+            .arg("-d")
+            .arg(&out)
+            .assert()
+            .success();
+        assert_eq!("long", fs::read_to_string(out.join(&file)).unwrap(), "{format}");
+    }
+}
