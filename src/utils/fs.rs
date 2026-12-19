@@ -5,6 +5,7 @@ use std::{
     env,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use fs_err::{self as fs, PathExt};
@@ -17,6 +18,7 @@ use crate::{
     extension::CompressionFormat,
     info_accessible,
     utils::{PathFmt, QuestionAction, strip_path_ascii_prefix},
+    warning,
 };
 
 pub fn is_path_stdin(path: &Path) -> bool {
@@ -83,12 +85,35 @@ pub fn unextracted_entries() -> u64 {
     UNEXTRACTED_ENTRIES.with(std::cell::Cell::get)
 }
 
+static INPUT_FILES: OnceLock<Vec<PathBuf>> = OnceLock::new();
+
+/// Remember the input files to keep any output from replacing one of them.
+pub fn set_input_files(paths: &[PathBuf]) {
+    let inputs = paths
+        .iter()
+        .filter(|path| !is_path_stdin(path))
+        .filter_map(|path| fs::canonicalize(path).ok())
+        .collect();
+    let _ = INPUT_FILES.set(inputs);
+}
+
+fn is_input_file(path: &Path) -> bool {
+    INPUT_FILES
+        .get()
+        .is_some_and(|inputs| fs::canonicalize(path).is_ok_and(|path| inputs.contains(&path)))
+}
+
 /// Decide where to extract a file when the path is taken. None means skip it.
 pub fn resolve_extraction_conflict(path: &Path, question_policy: QuestionPolicy) -> Result<Option<PathBuf>> {
     // a directory is merged into, anything else in the way is a conflict
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => return Ok(Some(path.to_path_buf())),
         Err(_) => return Ok(Some(path.to_path_buf())),
+        Ok(metadata) if metadata.is_file() && is_input_file(path) => {
+            warning!("Skipped {} because it is an input file", PathFmt(path));
+            mark_entry_unextracted();
+            return Ok(None);
+        }
         Ok(_) => {}
     }
 
@@ -123,7 +148,8 @@ pub fn remove_file_or_dir(path: &Path) -> Result<()> {
             );
         }
         fs::remove_dir_all(path)?;
-    } else if path.is_file() {
+    } else if path.is_file() || (path.is_symlink() && !path.exists()) {
+        // a dangling symlink is removed, a link to a device or pipe like /dev/stdout is written through
         fs::remove_file(path)?;
     }
     Ok(())
@@ -158,7 +184,8 @@ pub fn find_available_filename_by_renaming(path: &Path) -> Result<PathBuf> {
 
     for i in 1.. {
         let renamed_path = create_path_with_given_index(path, i);
-        if !renamed_path.fs_err_try_exists()? {
+        // a dangling symlink also takes the name
+        if !renamed_path.is_symlink() && !renamed_path.fs_err_try_exists()? {
             return Ok(renamed_path);
         }
     }

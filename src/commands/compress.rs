@@ -76,7 +76,14 @@ pub fn compress_files(
                     bzip3::write::Bz3Encoder::new(encoder, bzip3::BlockSize::DEFAULT),
                 )
             }
-            Lz4 => Box::new(lz4_flex::frame::FrameEncoder::new(encoder).auto_finish()),
+            // the content checksum makes a corrupt file fail instead of decompressing to wrong data
+            Lz4 => Box::new(
+                lz4_flex::frame::FrameEncoder::with_frame_info(
+                    lz4_flex::frame::FrameInfo::new().content_checksum(true),
+                    encoder,
+                )
+                .auto_finish(),
+            ),
             Lzma => {
                 let options = level.map_or_else(Default::default, |l| {
                     lzma_rust2::LzmaOptions::with_preset(l.clamp(0, 9) as u32)
@@ -120,6 +127,8 @@ pub fn compress_files(
                 )?;
                 // Use all available PHYSICAL cores for compression
                 zstd_encoder.multithread(physical_thread_count() as u32)?;
+                // the checksum makes a corrupt file fail instead of decompressing to wrong data
+                zstd_encoder.include_checksum(true)?;
                 Box::new(zstd_encoder.auto_finish())
             }
             Brotli => {

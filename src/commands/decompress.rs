@@ -21,7 +21,7 @@ use crate::{
         BytesFmt, LZMA_MEMLIMIT_BYTES, LimitedReader, MultiVolumeReader, PathFmt, copy_limited_decompression,
         file_size,
         io::{ReadSeek, lock_and_flush_output_stdio},
-        is_path_stdin, resolve_path_conflict, split_7z_volumes, user_wants_to_continue,
+        is_path_stdin, resolve_extraction_conflict, resolve_path_conflict, split_7z_volumes, user_wants_to_continue,
     },
     warning,
 };
@@ -66,29 +66,9 @@ pub fn prepare_decompress_target(
     let (first_extension, _) = split_first_compression_format(formats);
     let is_archive = matches!(first_extension, Tar | Zip | Rar | SevenZip);
 
-    // For a single file in an explicit directory, resolve the conflict on the file, not the directory
+    // a single file in --dir or --here conflicts only on its own name
     if !is_archive && (output_dir_was_explicit || here) {
-        let name = output_file_path.file_name().unwrap_or_default().to_os_string();
-        let file_target = output_dir.join(&name);
-        let claimed = claimed_targets.contains(&file_target);
-        // symlink_metadata makes a symlink in the way a conflict, not a path to write through
-        let resolved = if !claimed && fs::symlink_metadata(&file_target).is_err() {
-            file_target
-        } else if let Some(p) = resolve_path_conflict(&file_target, question_policy, QuestionAction::Decompression)? {
-            p
-        } else {
-            return Ok(PreparedTarget::Cancelled);
-        };
-        claimed_targets.insert(resolved.clone());
-        let file_name = resolved.file_name().unwrap_or_default().to_os_string();
-        let dir = resolved
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| output_dir.to_path_buf());
-        return Ok(PreparedTarget::Target {
-            dir,
-            file_name: Some(file_name),
-        });
+        return single_file_target(output_dir, output_file_path, question_policy, claimed_targets);
     }
 
     // --dir and --here unpack into output_dir as is
@@ -121,10 +101,36 @@ pub fn prepare_decompress_target(
     }
     claimed_targets.insert(resolved.clone());
 
-    let file_name = (!is_archive).then(|| output_file_path.file_name().unwrap_or_default().to_os_string());
+    if is_archive {
+        return Ok(PreparedTarget::Target {
+            dir: resolved,
+            file_name: None,
+        });
+    }
+    single_file_target(&resolved, output_file_path, question_policy, claimed_targets)
+}
+
+/// A single file is never merged, an existing one is renamed, replaced or skipped.
+fn single_file_target(
+    dir: &Path,
+    output_file_path: &Path,
+    question_policy: QuestionPolicy,
+    claimed_targets: &mut HashSet<PathBuf>,
+) -> Result<PreparedTarget> {
+    let path = dir.join(output_file_path.file_name().unwrap_or_default());
+    let Some(path) = resolve_extraction_conflict(&path, question_policy)? else {
+        return Ok(PreparedTarget::Cancelled);
+    };
+    if !claimed_targets.insert(path.clone()) {
+        warning!(
+            "Skipped {} because another input decompresses to the same file",
+            PathFmt(&path)
+        );
+        return Ok(PreparedTarget::Cancelled);
+    }
     Ok(PreparedTarget::Target {
-        dir: resolved,
-        file_name,
+        dir: dir.to_path_buf(),
+        file_name: path.file_name().map(ToOwned::to_owned),
     })
 }
 
@@ -211,18 +217,11 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
             };
 
             let final_output_path = dir.join(file_name);
-            #[cfg(unix)]
-            let mut writer = {
-                use fs_err::os::unix::fs::OpenOptionsExt;
-                fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(&final_output_path)?
-            };
-            #[cfg(not(unix))]
-            let mut writer = fs::File::create(&final_output_path)?;
+            // create_new fails instead of writing through a link or over a file another input wrote
+            let mut writer = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&final_output_path)?;
             io::copy(&mut reader, &mut writer)?;
             ControlFlow::Continue(DecompressionSummary::NonArchive {
                 output_path: final_output_path,
