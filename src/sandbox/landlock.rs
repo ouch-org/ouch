@@ -1,6 +1,6 @@
 //! Landlock filesystem sandbox backend.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use landlock::{
     ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
@@ -55,9 +55,18 @@ fn read_grant() -> BitFlags<AccessFs> {
     AccessFs::from_read(REQUIRED_ABI) & !AccessFs::Execute
 }
 
+// The time zone files are read after the sandbox starts to convert zip times to local time
+const SYSTEM_READ_PATHS: &[&str] = &["/etc/localtime", "/usr/share/zoneinfo"];
+
 fn install(policy: &SandboxPolicy) -> Result<(), RulesetError> {
     let ruleset = base_ruleset()?;
     let ruleset = add_rules(ruleset, policy.read_paths(), read_grant())?;
+    let system: Vec<PathBuf> = SYSTEM_READ_PATHS
+        .iter()
+        .map(PathBuf::from)
+        .filter(|path| path.exists())
+        .collect();
+    let ruleset = add_rules(ruleset, &system, read_grant())?;
     let ruleset = add_rules(ruleset, policy.read_write_paths(), write_grant())?;
     let ruleset = add_rules(ruleset, policy.remove_in_paths(), AccessFs::RemoveFile.into())?;
     let ruleset = add_rules(ruleset, policy.remove_dir_in_paths(), AccessFs::RemoveDir.into())?;
