@@ -2,9 +2,12 @@
 
 use std::{
     borrow::Cow,
+    cmp::Reverse,
+    collections::HashMap,
     env,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use fs_err::{self as fs, PathExt};
@@ -356,30 +359,123 @@ impl Drop for CwdGuard {
     }
 }
 
-/// Create each missing directory from `root` down to `dir` and fail if a component is a symlink.
-pub fn create_dir_inside_root(root: &Path, dir: &Path) -> Result<()> {
-    let rel = dir.strip_prefix(root).map_err(|_| {
-        FinalError::with_title("refusing to create a directory outside extraction root")
-            .detail(format!("dir: {}", PathFmt(dir)))
-    })?;
-    let mut probe = root.to_path_buf();
-    for comp in rel.components() {
-        probe.push(comp);
-        match fs::symlink_metadata(&probe) {
-            Ok(md) if md.is_dir() => {}
-            Ok(md) => {
-                let title = if md.file_type().is_symlink() {
-                    "refusing to traverse on-disk symlink during extraction"
-                } else {
-                    "refusing to extract into a path that is not a directory"
-                };
-                return Err(FinalError::with_title(title)
-                    .detail(format!("path: {}", PathFmt(&probe)))
-                    .into());
-            }
-            Err(_) => fs::create_dir(&probe)?,
+/// Folders made by one extraction, only these get the mode and time stored in the archive
+pub struct CreatedDirs {
+    root: PathBuf,
+    /// Device and inode of each folder with the mode and time it gets at the end
+    dirs: HashMap<PathBuf, ((u64, u64), Option<u32>, Option<SystemTime>)>,
+}
+
+impl CreatedDirs {
+    pub fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            dirs: HashMap::new(),
         }
     }
+
+    /// Create missing folders down to `dir` without passing a symlink and keep `mode` and `mtime` if this extraction made `dir`
+    pub fn create(&mut self, dir: &Path, mode: Option<u32>, mtime: Option<SystemTime>) -> Result<()> {
+        let rel = dir.strip_prefix(&self.root).map_err(|_| {
+            FinalError::with_title("refusing to create a directory outside extraction root")
+                .detail(format!("dir: {}", PathFmt(dir)))
+        })?;
+        let mode = mode.map(|mode| sanitize_archive_mode(mode) & !*crate::UMASK);
+        // The owner can fill the folder and other users cannot write to it until the end
+        let start_mode = mode.map(|mode| (mode | 0o700) & 0o775);
+        let mut probe = self.root.clone();
+        for comp in rel.components() {
+            probe.push(comp);
+            match fs::symlink_metadata(&probe) {
+                Ok(md) if md.is_dir() => {}
+                Ok(md) => {
+                    let title = if md.file_type().is_symlink() {
+                        "refusing to traverse on-disk symlink during extraction"
+                    } else {
+                        "refusing to extract into a path that is not a directory"
+                    };
+                    return Err(FinalError::with_title(title)
+                        .detail(format!("path: {}", PathFmt(&probe)))
+                        .into());
+                }
+                Err(_) => {
+                    match start_mode.filter(|_| probe == dir) {
+                        // The folder of the entry starts with its mode like with bsdtar
+                        #[cfg(unix)]
+                        Some(start_mode) => {
+                            use std::os::unix::fs::DirBuilderExt;
+                            std::fs::DirBuilder::new()
+                                .mode(start_mode)
+                                .create(&probe)
+                                .map_err(|err| {
+                                    FinalError::with_title(format!("Could not create {}", PathFmt(&probe)))
+                                        .detail(err.to_string())
+                                })?;
+                        }
+                        _ => fs::create_dir(&probe)?,
+                    }
+                    // Windows folders have no mode and are not tracked
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        let md = fs::symlink_metadata(&probe)?;
+                        self.dirs.insert(probe.clone(), ((md.dev(), md.ino()), None, None));
+                    }
+                }
+            }
+        }
+
+        if let Some((id, kept_mode, kept_mtime)) = self.dirs.get_mut(dir) {
+            if let Some(mode) = mode {
+                // A folder made earlier for other entries gets the start mode now
+                set_dir_mode_and_time(dir, *id, start_mode, None)?;
+                *kept_mode = Some(mode);
+            }
+            *kept_mtime = mtime.or(*kept_mtime);
+        }
+        Ok(())
+    }
+
+    /// Set the kept modes and times deepest first because a read-only folder would block its subfolders
+    pub fn apply(self) -> Result<()> {
+        let mut dirs: Vec<_> = self.dirs.into_iter().collect();
+        dirs.sort_by_key(|(path, _)| Reverse(path.components().count()));
+        for (path, (id, mode, mtime)) in dirs {
+            if mode.is_some() || mtime.is_some() {
+                set_dir_mode_and_time(&path, id, mode, mtime)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Set the mode and time of the folder at `path` if it is still the folder `id`
+#[cfg(unix)]
+fn set_dir_mode_and_time(path: &Path, id: (u64, u64), mode: Option<u32>, mtime: Option<SystemTime>) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use fs_err::os::unix::fs::OpenOptionsExt;
+
+    // Fails on a symlink and skips a folder that was put in place of the created one
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    let md = dir.metadata()?;
+    if (md.dev(), md.ino()) == id {
+        if let Some(mode) = mode {
+            // Keep the setgid bit a new folder inherits from its parent
+            dir.set_permissions(std::fs::Permissions::from_mode(mode | (md.mode() & 0o2000)))?;
+        }
+        if let Some(mtime) = mtime {
+            dir.file().set_modified(mtime)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_dir_mode_and_time(_path: &Path, _id: (u64, u64), _mode: Option<u32>, _mtime: Option<SystemTime>) -> Result<()> {
     Ok(())
 }
 
@@ -631,11 +727,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn create_dir_inside_root_refuses_symlinked_dir() {
+    fn created_dirs_refuse_symlinked_dir() {
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), root.path().join("sub")).unwrap();
-        let err = create_dir_inside_root(root.path(), &root.path().join("sub/inner")).unwrap_err();
+        let err = CreatedDirs::new(root.path())
+            .create(&root.path().join("sub/inner"), None, None)
+            .unwrap_err();
         assert!(err.to_string().contains("symlink"), "{err}");
         assert!(!outside.path().join("inner").exists());
     }

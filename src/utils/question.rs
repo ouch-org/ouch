@@ -130,7 +130,13 @@ pub fn create_file_or_prompt_on_conflict(
 ) -> Result<Option<(fs::File, PathBuf)>> {
     let path = path.to_owned();
 
-    match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // Only the owner can open the file until it gets its final mode
+    #[cfg(unix)]
+    fs_err::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+
+    match options.open(&path) {
         Ok(file) => return Ok(Some((file, path))),
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(Error::from(e)),
 
@@ -163,7 +169,11 @@ pub fn create_file_or_prompt_on_conflict(
         FileConflictOperation::Rename => utils::find_available_filename_by_renaming(&path)?,
     };
 
-    let file = fs::File::create(&path_to_create_file)?;
+    let file = options
+        .create_new(false)
+        .create(true)
+        .truncate(true)
+        .open(&path_to_create_file)?;
     Ok(Some((file, path_to_create_file)))
 }
 

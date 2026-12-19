@@ -14,18 +14,16 @@ use same_file::Handle;
 use time::{OffsetDateTime, PrimitiveDateTime, UtcOffset};
 use zip::{self, DateTime, ZipArchive, read::ZipFile};
 
-#[cfg(unix)]
-use crate::utils::sanitize_archive_mode;
 use crate::{
     QuestionPolicy, Result,
     error::FinalError,
     info, info_accessible,
     list::{FileInArchive, ListFileType},
     utils::{
-        BytesFmt, FileType, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, canonicalize,
-        cd_into_same_dir_as, copy_limited_decompression, create_dir_inside_root, create_symlink,
-        get_invalid_utf8_paths, is_same_file_as_output, pretty_format_list_of_paths, read_file_type,
-        resolve_extraction_conflict, validate_dest_inside_root, validate_symlink_target,
+        BytesFmt, CreatedDirs, FileType, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, canonicalize,
+        cd_into_same_dir_as, copy_limited_decompression, create_symlink, get_invalid_utf8_paths,
+        is_same_file_as_output, pretty_format_list_of_paths, read_file_type, resolve_extraction_conflict,
+        sanitize_archive_mode, validate_dest_inside_root, validate_symlink_target,
     },
     warning,
 };
@@ -43,6 +41,7 @@ where
 {
     let mut files_unpacked = 0;
     let mut archive = ZipArchive::new(reader)?;
+    let mut dirs = CreatedDirs::new(output_folder);
 
     for idx in 0..archive.len() {
         let mut file = match password {
@@ -85,11 +84,13 @@ where
                     #[cfg(windows)]
                     std::os::windows::fs::symlink_dir(&target, &file_path)?;
                 } else {
-                    create_dir_inside_root(output_folder, &file_path)?;
+                    // Only a Unix mode is used because a DOS read-only flag does not protect a folder
+                    let mode = mode.filter(|_| file.system() == zip::System::Unix);
+                    dirs.create(&file_path, mode.and_then(valid_unix_permissions), modified_time(&file))?;
                 }
             }
             _is_file @ false => {
-                create_dir_inside_root(output_folder, file_path.parent().unwrap_or(output_folder))?;
+                dirs.create(file_path.parent().unwrap_or(output_folder), None, None)?;
 
                 let mode = file.unix_mode();
                 let is_symlink = mode.is_some_and(|mode| mode & 0o170000 == 0o120000);
@@ -139,6 +140,7 @@ where
         files_unpacked += 1;
     }
 
+    dirs.apply()?;
     Ok(files_unpacked)
 }
 
@@ -280,14 +282,17 @@ where
                     #[cfg(unix)]
                     let options = options.unix_permissions(mode);
                     // Updated last modified time
-                    let last_modified_time = options.last_modified_time(get_last_modified_time(&file));
+                    let last_modified_time = options.last_modified_time(get_last_modified_time(&metadata));
 
                     writer.start_file(entry_name, encrypted(last_modified_time))?;
                     io::copy(&mut file, &mut writer)?;
                 }
                 FileType::Directory => {
+                    let options = default_options.last_modified_time(get_last_modified_time(&metadata));
+                    #[cfg(unix)]
+                    let options = options.unix_permissions(mode);
                     // Directory entries have no data and get an invalid size when ZIP64 is forced on
-                    writer.add_directory(entry_name, default_options.large_file(false))?;
+                    writer.add_directory(entry_name, options.large_file(false))?;
                 }
                 FileType::Symlink => {
                     let target_path = path.read_link()?;
@@ -343,9 +348,9 @@ fn display_zip_comment_if_exists<R: Read>(file: &ZipFile<'_, R>) {
     }
 }
 
-fn get_last_modified_time(file: &fs::File) -> DateTime {
-    file.metadata()
-        .and_then(|metadata| metadata.modified())
+fn get_last_modified_time(metadata: &std::fs::Metadata) -> DateTime {
+    metadata
+        .modified()
         .ok()
         .and_then(|time| {
             let datetime = OffsetDateTime::from(time);
@@ -356,19 +361,18 @@ fn get_last_modified_time(file: &fs::File) -> DateTime {
 }
 
 fn set_last_modified_time<R: Read>(zip_file: &ZipFile<'_, R>, output_file: &fs::File) -> Result<()> {
-    let file_time = zip_file
-        .last_modified()
-        .and_then(|datetime| PrimitiveDateTime::try_from(datetime).ok())
-        .map(|pdt| {
-            let offset = local_offset_for(pdt).unwrap_or(UtcOffset::UTC);
-            system_time_from_local_datetime(pdt, offset)
-        });
-
-    if let Some(modification_time) = file_time {
+    if let Some(modification_time) = modified_time(zip_file) {
         output_file.file().set_modified(modification_time)?;
     }
 
     Ok(())
+}
+
+/// Modification time of a zip entry, which zip stores in local time
+fn modified_time<R: Read>(zip_file: &ZipFile<'_, R>) -> Option<SystemTime> {
+    let datetime = PrimitiveDateTime::try_from(zip_file.last_modified()?).ok()?;
+    let offset = local_offset_for(datetime).unwrap_or(UtcOffset::UTC);
+    Some(system_time_from_local_datetime(datetime, offset))
 }
 
 fn zip_datetime_from_offset(datetime: OffsetDateTime, offset: UtcOffset) -> Option<DateTime> {
@@ -395,7 +399,6 @@ fn system_time_from_local_datetime(datetime: PrimitiveDateTime, offset: UtcOffse
 }
 
 /// A zip mode without Unix file-type bits isn't a real Unix mode, so its permissions are ignored.
-#[cfg(unix)]
 fn valid_unix_permissions(mode: u32) -> Option<u32> {
     (mode & 0o170000 != 0).then(|| sanitize_archive_mode(mode))
 }

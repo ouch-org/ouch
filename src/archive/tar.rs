@@ -3,11 +3,10 @@
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
-    cmp::Reverse,
     collections::HashMap,
     io::{self, prelude::*},
-    ops::Not,
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
 use fs_err as fs;
@@ -19,9 +18,9 @@ use crate::{
     info,
     list::{FileInArchive, ListFileType},
     utils::{
-        self, BytesFmt, FileType, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, canonicalize,
-        create_symlink, is_same_file_as_output, read_file_type, resolve_extraction_conflict, sanitize_archive_mode,
-        set_permission_mode, validate_dest_inside_root, validate_entry_path, validate_symlink_target,
+        self, BytesFmt, CreatedDirs, FileType, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, canonicalize,
+        create_symlink, is_same_file_as_output, read_file_type, resolve_extraction_conflict, validate_dest_inside_root,
+        validate_entry_path, validate_symlink_target,
     },
     warning,
 };
@@ -34,7 +33,7 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
     archive.set_mask(*UMASK);
 
     let mut files_unpacked = 0;
-    let mut read_only_dirs_and_modes = Vec::new();
+    let mut dirs = CreatedDirs::new(output_folder);
 
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -96,40 +95,26 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
                 let full_path = output_folder.join(&safe_relpath);
 
                 validate_dest_inside_root(output_folder, &full_path)?;
+                // Parents made here are tracked because a later folder entry may set their mode and time
+                dirs.create(full_path.parent().unwrap_or(output_folder), None, None)?;
 
                 let Some(dest) = resolve_extraction_conflict(&full_path, question_policy)? else {
                     continue;
                 };
-
-                let dest = if dest == full_path {
-                    entry.unpack_in(output_folder)?;
-                    dest
+                let target = canonical_dest_inside_root(output_folder, &dest)?;
+                if entry.header().entry_type() == tar::EntryType::GNUSparse {
+                    // The tar crate keeps the holes of a sparse file
+                    entry.unpack(&target)?;
                 } else {
-                    let dest = canonical_dest_inside_root(output_folder, &dest)?;
-                    entry.unpack(&dest)?;
-                    dest
-                };
+                    write_file(&mut entry, &target)?;
+                }
                 written = Some(dest);
             }
             tar::EntryType::Directory => {
-                let original_mode = entry.header().mode()?;
-                let mode = sanitize_archive_mode(original_mode) & !*UMASK;
-                let is_writeable = (mode & 0o300) == 0o300;
-
-                // this is no-op when dir already exists, errs if a file with another type is found there
-                entry.unpack_in(output_folder)?;
-
-                if cfg!(unix) && is_writeable.not() {
-                    // We unpacked a read-only directory, make it writeable so that we can
-                    // create the files inside of it, by the end, restore the original mode
-                    let original_path = entry.path()?.to_path_buf();
-                    let safe_relpath = validate_entry_path(&original_path)?;
-                    let unpacked = output_folder.join(&safe_relpath);
-                    set_permission_mode(&unpacked, mode | 0o300)?;
-
-                    // Store the absolute path because the restore loop runs without changing directory.
-                    read_only_dirs_and_modes.push((unpacked, mode));
-                }
+                let safe_relpath = validate_entry_path(&entry.path()?)?;
+                let header = entry.header();
+                let mtime = header.mtime().ok().and_then(unix_time);
+                dirs.create(&output_folder.join(safe_relpath), Some(header.mode()?), mtime)?;
             }
             // Devices and fifos are not extracted so they exist only in the archive
             tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo => {
@@ -152,14 +137,7 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
         files_unpacked += 1;
     }
 
-    // Restore original modes deepest first, a parent without search would block its children
-    if cfg!(unix) {
-        read_only_dirs_and_modes.sort_by_key(|(path, _)| Reverse(path.components().count()));
-        for (path, mode) in &read_only_dirs_and_modes {
-            set_permission_mode(path, *mode)?;
-        }
-    }
-
+    dirs.apply()?;
     Ok(files_unpacked)
 }
 
@@ -174,6 +152,37 @@ pub fn list_archive(mut archive: tar::Archive<impl Read>) -> Result<impl Iterato
     });
 
     Ok(entries.collect::<Vec<_>>().into_iter())
+}
+
+/// Write a file with its final mode from the start like GNU tar and bsdtar
+fn write_file(entry: &mut tar::Entry<impl Read>, dest: &Path) -> Result<()> {
+    let mtime = entry.header().mtime().ok().and_then(unix_time);
+    #[cfg(unix)]
+    let mut file = {
+        use fs_err::os::unix::fs::OpenOptionsExt;
+
+        use crate::utils::sanitize_archive_mode;
+
+        // An invalid mode field gets the default mode like GNU tar does
+        let mode = entry.header().mode().map_or(0o666, sanitize_archive_mode);
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(dest)?
+    };
+    #[cfg(not(unix))]
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(dest)?;
+    io::copy(entry, &mut file)?;
+    if let Some(mtime) = mtime {
+        file.file()
+            .set_times(std::fs::FileTimes::new().set_accessed(mtime).set_modified(mtime))?;
+    }
+    Ok(())
+}
+
+fn unix_time(secs: u64) -> Option<SystemTime> {
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }
 
 fn get_file_type(header: &tar::Header, file: &tar::Entry<impl Read>) -> Result<ListFileType> {
