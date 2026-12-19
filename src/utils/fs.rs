@@ -5,6 +5,10 @@ use std::{
     env,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use fs_err::{self as fs, PathExt};
@@ -17,6 +21,7 @@ use crate::{
     extension::CompressionFormat,
     info_accessible,
     utils::{PathFmt, QuestionAction, strip_path_ascii_prefix},
+    warning,
 };
 
 pub fn is_path_stdin(path: &Path) -> bool {
@@ -35,6 +40,13 @@ pub fn resolve_path_conflict(
     question_policy: QuestionPolicy,
     question_action: QuestionAction,
 ) -> Result<Option<PathBuf>> {
+    // an input is never replaced or used as the output folder
+    if is_input_file(path) {
+        warning!("Skipped {} because it is an input file", PathFmt(path));
+        mark_entry_failed();
+        return Ok(None);
+    }
+
     // a symlink here would send every write behind it out of the output directory
     if fs::symlink_metadata(path).is_ok_and(|md| md.file_type().is_symlink()) {
         // a link cannot be merged into, so only offer rename, overwrite or skip
@@ -83,12 +95,60 @@ pub fn unextracted_entries() -> u64 {
     UNEXTRACTED_ENTRIES.with(std::cell::Cell::get)
 }
 
+static ENTRY_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Count an entry ouch could not extract and make the run exit with an error
+pub fn mark_entry_failed() {
+    mark_entry_unextracted();
+    ENTRY_FAILED.store(true, Ordering::Relaxed);
+}
+
+/// Whether an entry could not be extracted during this run
+pub fn entry_failed() -> bool {
+    ENTRY_FAILED.load(Ordering::Relaxed)
+}
+
+static INPUT_FILES: OnceLock<Vec<PathBuf>> = OnceLock::new();
+
+/// Remember the input files to keep any output from replacing one of them.
+pub fn set_input_files(paths: &[PathBuf]) {
+    let inputs = paths
+        .iter()
+        .filter(|path| !is_path_stdin(path))
+        .filter_map(|path| fs::canonicalize(path).ok())
+        .collect();
+    let _ = INPUT_FILES.set(inputs);
+}
+
+fn is_input_file(path: &Path) -> bool {
+    INPUT_FILES
+        .get()
+        .is_some_and(|inputs| fs::canonicalize(path).is_ok_and(|path| inputs.contains(&path)))
+}
+
 /// Decide where to extract a file when the path is taken. None means skip it.
 pub fn resolve_extraction_conflict(path: &Path, question_policy: QuestionPolicy) -> Result<Option<PathBuf>> {
+    let Some((path, replace)) = ask_extraction_conflict(path, question_policy)? else {
+        return Ok(None);
+    };
+    if replace {
+        // unlink instead of writing through it, the old entry may be a link or a pipe
+        fs::remove_file(&path)?;
+    }
+    Ok(Some(path))
+}
+
+/// Like resolve_extraction_conflict but returns whether the old entry must be removed instead of removing it
+pub fn ask_extraction_conflict(path: &Path, question_policy: QuestionPolicy) -> Result<Option<(PathBuf, bool)>> {
     // a directory is merged into, anything else in the way is a conflict
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => return Ok(Some(path.to_path_buf())),
-        Err(_) => return Ok(Some(path.to_path_buf())),
+        Ok(metadata) if metadata.is_dir() => return Ok(Some((path.to_path_buf(), false))),
+        Err(_) => return Ok(Some((path.to_path_buf(), false))),
+        Ok(metadata) if metadata.is_file() && is_input_file(path) => {
+            warning!("Skipped {} because it is an input file", PathFmt(path));
+            mark_entry_failed();
+            return Ok(None);
+        }
         Ok(_) => {}
     }
 
@@ -98,12 +158,8 @@ pub fn resolve_extraction_conflict(path: &Path, question_policy: QuestionPolicy)
             mark_entry_unextracted();
             Ok(None)
         }
-        FileConflictOperation::Rename => Ok(Some(find_available_filename_by_renaming(path)?)),
-        FileConflictOperation::Overwrite | FileConflictOperation::Merge => {
-            // unlink instead of writing through it, the old entry may be a link or a pipe
-            fs::remove_file(path)?;
-            Ok(Some(path.to_path_buf()))
-        }
+        FileConflictOperation::Rename => Ok(Some((find_available_filename_by_renaming(path)?, false))),
+        FileConflictOperation::Overwrite | FileConflictOperation::Merge => Ok(Some((path.to_path_buf(), true))),
     }
 }
 
@@ -123,7 +179,8 @@ pub fn remove_file_or_dir(path: &Path) -> Result<()> {
             );
         }
         fs::remove_dir_all(path)?;
-    } else if path.is_file() {
+    } else if path.is_file() || (path.is_symlink() && !path.exists()) {
+        // a dangling symlink is removed, a link to a device or pipe like /dev/stdout is written through
         fs::remove_file(path)?;
     }
     Ok(())
@@ -158,7 +215,8 @@ pub fn find_available_filename_by_renaming(path: &Path) -> Result<PathBuf> {
 
     for i in 1.. {
         let renamed_path = create_path_with_given_index(path, i);
-        if !renamed_path.fs_err_try_exists()? {
+        // a dangling symlink also takes the name
+        if !renamed_path.is_symlink() && !renamed_path.fs_err_try_exists()? {
             return Ok(renamed_path);
         }
     }
