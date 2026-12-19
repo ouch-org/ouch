@@ -39,6 +39,13 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
     for entry in archive.entries()? {
         let mut entry = entry?;
 
+        // tar skips names with .. skip them here before an old file is replaced
+        if entry.path()?.components().any(|c| c == std::path::Component::ParentDir) {
+            warning!("Skipped {} because its path contains ..", PathFmt(&entry.path()?));
+            crate::utils::mark_entry_unextracted();
+            continue;
+        }
+
         // Set when the user renamed a file so the log can show the real path.
         let mut written = None;
 
