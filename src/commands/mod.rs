@@ -337,6 +337,9 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                     for volume in utils::split_7z_volumes(f)? {
                         policy.allow_read(sandbox::canonicalize_for_sandbox(&volume));
                     }
+                    for volume in utils::rar_volumes(f) {
+                        policy.allow_read(sandbox::canonicalize_for_sandbox(&volume));
+                    }
                 }
 
                 // Collect the directories the warnings refer to while building the policy.
@@ -507,6 +510,9 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 for f in &files {
                     policy.allow_read(sandbox::canonicalize_for_sandbox(f));
                     for volume in utils::split_7z_volumes(f)? {
+                        policy.allow_read(sandbox::canonicalize_for_sandbox(&volume));
+                    }
+                    for volume in utils::rar_volumes(f) {
                         policy.allow_read(sandbox::canonicalize_for_sandbox(&volume));
                     }
                 }

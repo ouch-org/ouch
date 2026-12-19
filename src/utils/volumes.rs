@@ -13,6 +13,42 @@ use crate::{
     utils::PathFmt,
 };
 
+/// The next volumes of a rar input, unrar opens them by name inside the sandbox
+pub fn rar_volumes(path: &Path) -> Vec<PathBuf> {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Vec::new();
+    };
+    let Some(stem) = name
+        .get(..name.len().saturating_sub(4))
+        .filter(|_| name.to_ascii_lowercase().ends_with(".rar"))
+    else {
+        return Vec::new();
+    };
+    let extension = &name[stem.len()..];
+    // unrar names new style volumes x.part1.rar, x.part2.rar and keeps leading zeros
+    let new_style = stem
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map(|end| stem.split_at(end + 1))
+        .filter(|(base, number)| !number.is_empty() && base.to_ascii_lowercase().ends_with(".part"));
+    let next_name = |index: usize| match new_style {
+        Some((base, number)) => {
+            let next = number.parse::<usize>().ok()? + index + 1;
+            Some(format!("{base}{next:0width$}{extension}", width = number.len()))
+        }
+        // unrar names RAR4 volumes x.rar, x.r00, x.r01 and so on
+        None => {
+            let letter = char::from(extension.as_bytes()[1] + u8::try_from(index / 100).ok()?);
+            Some(format!("{stem}.{letter}{:02}", index % 100))
+        }
+    };
+    (0..)
+        .map_while(next_name)
+        .map(|name| path.with_file_name(name))
+        // skip a volume that is a symlink instead of following it outside the input set
+        .take_while(|volume| fs::symlink_metadata(volume).is_ok_and(|meta| meta.is_file()))
+        .collect()
+}
+
 /// Lists all volumes of a split 7z archive from its first volume `archive.7z.001` and nothing for other paths.
 pub fn split_7z_volumes(path: &Path) -> Result<Vec<PathBuf>> {
     let Some(base) = split_7z_base(path) else {
