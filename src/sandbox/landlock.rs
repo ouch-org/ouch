@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use landlock::{
-    ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
-    RulesetCreated, RulesetCreatedAttr, RulesetError, Scope,
+    ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd, RestrictSelfAttr,
+    Ruleset, RulesetAttr, RulesetCreated, RulesetCreatedAttr, RulesetError, Scope,
 };
 
 use super::SandboxPolicy;
@@ -13,6 +13,8 @@ use crate::warning;
 // Landlock ABI v6 is required (Linux 6.12).
 // It covers filesystem and network rights and IPC scoping.
 const REQUIRED_ABI: ABI = ABI::V6;
+// Rights of newer kernels are added where the kernel has them
+const LATEST_ABI: ABI = ABI::V10;
 
 pub fn apply(policy: &SandboxPolicy) -> bool {
     match install(policy) {
@@ -35,6 +37,10 @@ fn base_ruleset() -> Result<RulesetCreated, RulesetError> {
         .handle_access(AccessFs::from_all(REQUIRED_ABI))?
         .handle_access(AccessNet::from_all(REQUIRED_ABI))?
         .scope(Scope::from_all(REQUIRED_ABI))?
+        // Linux 7.1 adds connects to pathname UNIX sockets and Linux 7.2 adds UDP
+        .set_compatibility(CompatLevel::BestEffort)
+        .handle_access(AccessFs::from_all(LATEST_ABI))?
+        .handle_access(AccessNet::from_all(LATEST_ABI))?
         .create()
 }
 
@@ -44,9 +50,14 @@ pub fn is_available() -> bool {
 }
 
 // Rights an extractor needs inside an output directory.
-// It never grants execution or device nodes or device ioctls.
+// It never grants execution, device nodes, device ioctls, sockets or fifos.
 fn write_grant() -> BitFlags<AccessFs> {
-    let denied = AccessFs::Execute | AccessFs::IoctlDev | AccessFs::MakeChar | AccessFs::MakeBlock;
+    let denied = AccessFs::Execute
+        | AccessFs::IoctlDev
+        | AccessFs::MakeChar
+        | AccessFs::MakeBlock
+        | AccessFs::MakeSock
+        | AccessFs::MakeFifo;
     AccessFs::from_all(REQUIRED_ABI) & !denied
 }
 
@@ -72,7 +83,11 @@ fn install(policy: &SandboxPolicy) -> Result<(), RulesetError> {
     let ruleset = add_rules(ruleset, policy.remove_dir_in_paths(), AccessFs::RemoveDir.into())?;
     // No network rules and no scope exceptions are added.
     // So nothing can open TCP or reach abstract sockets or signal outside processes.
-    let _ = ruleset.restrict_self()?;
+    // Linux 7.0 adds TSYNC which also restricts the threads started before, like the logger thread
+    let _ = ruleset
+        .set_compatibility(CompatLevel::BestEffort)
+        .all_threads(true)?
+        .restrict_self()?;
     Ok(())
 }
 
@@ -134,6 +149,9 @@ mod tests {
         assert!(!g.contains(AccessFs::IoctlDev));
         assert!(!g.contains(AccessFs::MakeChar));
         assert!(!g.contains(AccessFs::MakeBlock));
+        assert!(!g.contains(AccessFs::MakeSock));
+        assert!(!g.contains(AccessFs::MakeFifo));
+        assert!(!g.contains(AccessFs::ResolveUnix));
     }
 
     #[test]
