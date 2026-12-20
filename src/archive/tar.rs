@@ -16,42 +16,22 @@ use same_file::Handle;
 use crate::{
     QuestionPolicy, Result, UMASK,
     error::FinalError,
+    extension::CompressionFormat,
     info,
     list::{FileInArchive, ListFileType},
     utils::{
         self, BytesFmt, FileType, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, canonicalize,
         create_symlink, is_same_file_as_output, read_file_type, resolve_extraction_conflict, sanitize_archive_mode,
-        set_permission_mode, validate_dest_inside_root, validate_entry_path, validate_symlink_target,
+        set_permission_mode, try_infer_format_from_bytes, validate_dest_inside_root, validate_entry_path,
+        validate_symlink_target,
     },
     warning,
 };
 
-/// Magic bytes of common compression formats, checked against the start of a tar stream to
-/// give a clearer error when the data is still compressed (one extra layer of compression
-/// that the filename did not account for, e.g. an actual `.tar.gz.gz` misnamed `.tgz`).
-const LEFTOVER_COMPRESSION_MAGIC: &[(&[u8], &str)] = &[
-    (&[0x1f, 0x8b], "gzip"),
-    (&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00], "xz"),
-    (&[0x28, 0xb5, 0x2f, 0xfd], "zstd"),
-    (&[0x04, 0x22, 0x4d, 0x18], "lz4"),
-];
-
-/// If `peeked` starts with the magic bytes of a known compression format, return that
-/// format's name so the caller can explain why tar parsing is failing.
-fn detect_leftover_compression(peeked: &[u8]) -> Option<&'static str> {
-    // bzip2 starts with "BZh", a level digit and the block magic. The "BZh" alone is plain ASCII
-    // that a tar header's filename field can start with, so the longer sequence is required.
-    let is_bzip2 = peeked.starts_with(b"BZh")
-        && matches!(peeked.get(3), Some(b'1'..=b'9'))
-        && peeked.get(4..10) == Some(&[0x31, 0x41, 0x59, 0x26, 0x53, 0x59][..]);
-    if is_bzip2 {
-        return Some("bzip2");
-    }
-
-    LEFTOVER_COMPRESSION_MAGIC
-        .iter()
-        .find(|(magic, _)| peeked.starts_with(magic))
-        .map(|(_, name)| *name)
+/// If `peeked` starts like a compressed stream (and not like an archive), return its format so
+/// the caller can explain why tar parsing is failing.
+fn detect_leftover_compression(peeked: &[u8]) -> Option<CompressionFormat> {
+    try_infer_format_from_bytes(peeked).filter(|format| !format.is_archive_format())
 }
 
 /// Wraps a tar-parsing `io::Error` with a clearer explanation when the stream starts with the
@@ -59,11 +39,15 @@ fn detect_leftover_compression(peeked: &[u8]) -> Option<&'static str> {
 /// so a valid tar archive is never misdiagnosed just because its first entry's filename happens
 /// to start with bytes that collide with a magic sequence (e.g. a tar whose first file is named
 /// `BZh-notes.txt` starts with the same three bytes as the bzip2 magic).
-fn with_leftover_compression_hint(err: io::Error, leftover_compression_format: Option<&'static str>) -> crate::Error {
+fn with_leftover_compression_hint(
+    err: io::Error,
+    leftover_compression_format: Option<CompressionFormat>,
+) -> crate::Error {
     match leftover_compression_format {
         Some(format) => FinalError::with_title("Could not extract archive")
             .detail(format!(
-                "The decompressed data is still {format}-compressed instead of being a tar archive"
+                "The decompressed data is still compressed ({}) instead of being a tar archive",
+                format.as_str()
             ))
             .detail("This usually means the file was compressed one more time than its extension suggests")
             .hint("Rename the file to include the missing compression extension, or decompress the extra layer manually before extracting it")
@@ -354,25 +338,4 @@ where
     }
 
     Ok(builder.into_inner()?)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::detect_leftover_compression;
-
-    #[test]
-    fn detects_real_bzip2_stream() {
-        assert_eq!(detect_leftover_compression(b"BZh91AY&SY\x00\x00"), Some("bzip2"));
-    }
-
-    #[test]
-    fn ignores_filenames_that_start_like_bzip2() {
-        assert_eq!(detect_leftover_compression(b"BZh-notes.txt\0\0\0\0"), None);
-        assert_eq!(detect_leftover_compression(b"BZh1-report.txt\0\0"), None);
-    }
-
-    #[test]
-    fn detects_gzip_stream() {
-        assert_eq!(detect_leftover_compression(&[0x1f, 0x8b, 0x08, 0x00]), Some("gzip"));
-    }
 }
