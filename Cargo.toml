@@ -53,7 +53,7 @@ zip = { version = "9.2.1", default-features = false, features = [
 zstd = { version = "0.14.3", default-features = false, features = ["zstdmt"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-landlock = "0.4.5"
+landlock = "0.4.8"
 libseccomp = { version = "0.4.0", optional = true }
 
 [dev-dependencies]
