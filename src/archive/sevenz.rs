@@ -107,7 +107,7 @@ where
             Ok(true) // Always proceed
         };
 
-    // A memory cap makes the library stream each block instead of decoding it whole into memory
+    // The cap limits header and dictionary memory and keeps LZMA2 on one thread that does not buffer whole work units
     let limits = sevenz_rust2::ExtractLimits::new().max_memory_kb(4 * 1024 * 1024);
     let result = match password {
         Some(password) => sevenz_rust2::decompress_with_extract_fn_password_and_limits(

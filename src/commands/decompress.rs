@@ -100,8 +100,8 @@ pub fn prepare_decompress_target(
         output_file_path.with_extension("")
     };
     let is_cwd = target == *INITIAL_CURRENT_DIR;
-    // merging several inputs into the CWD is intentional so the claimed check skips it
-    let claimed_by_earlier_input = !is_cwd && claimed_targets.contains(&target);
+    // The claimed check skips the CWD and the --dir directory because several inputs merge there on purpose
+    let claimed_by_earlier_input = !is_cwd && !output_dir_was_explicit && claimed_targets.contains(&target);
     let existing = fs::symlink_metadata(&target).ok();
     // a symlink is never a valid target, writing into it would leave the output directory
     let is_empty_dir = existing.as_ref().is_some_and(|md| md.is_dir()) && target.read_dir()?.next().is_none();
