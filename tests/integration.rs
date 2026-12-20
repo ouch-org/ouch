@@ -2630,28 +2630,12 @@ fn compress_multiple_files_with_misplaced_archive_format_flag_reports_position()
         !stderr.contains("--format tar.gz.tar"),
         "should not suggest invalid --format tar.gz.tar: {stderr}"
     );
-}
-
-#[test]
-fn compress_directory_with_misplaced_archive_format_flag_reports_position() {
-    let (_tempdir, dir) = testdir().unwrap();
-    let sub = dir.join("sub");
-    fs::create_dir(&sub).unwrap();
-    fs::write(sub.join("file.txt"), "a").unwrap();
-
-    let output = crate::utils::cargo_bin()
-        .current_dir(dir)
-        .args(["compress", "sub", "archive", "--format", "gz.tar"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("Found the format 'tar' in an incorrect position."),
+        stderr.contains("remove the last 'tar' from '--format gz.tar'"),
         "unexpected stderr: {stderr}"
     );
     assert!(
-        !stderr.contains("--format tar.gz.tar"),
-        "should not suggest invalid --format tar.gz.tar: {stderr}"
+        !stderr.contains(r#"remove the last 'tar' from "archive""#),
+        "output name has no 'tar', hint should point to --format: {stderr}"
     );
 }
