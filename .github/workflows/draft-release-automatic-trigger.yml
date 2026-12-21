@@ -48,7 +48,7 @@ jobs:
           done
 
       - name: Create release
-        uses: softprops/action-gh-release@v3.0.2
+        uses: softprops/action-gh-release@v3.0.6
         with:
           draft: true
           files: output_assets/ouch-*
