@@ -54,8 +54,9 @@ pub fn compress_files(
 
     let (first_format, formats) = split_first_compression_format(&extensions);
 
-    // zip and 7z seek in their output so without a chained format they write to the file instead of memory
-    if formats.is_empty() && matches!(first_format, Zip | SevenZip) {
+    // zip and 7z seek in their output and write straight to it only when it is a regular file
+    let output_is_file = file_writer.get_ref().file.metadata()?.is_file();
+    if formats.is_empty() && matches!(first_format, Zip | SevenZip) && output_is_file {
         if first_format == Zip {
             let policy = file_visibility_policy;
             archive::zip::build_archive(&files, output_path, &mut file_writer, policy, follow_symlinks, password)?;
