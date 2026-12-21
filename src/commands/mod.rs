@@ -188,6 +188,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 file_visibility_policy,
                 level,
                 password,
+                sandbox_active,
             );
 
             if let Ok(true) = compress_result {

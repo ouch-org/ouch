@@ -1,7 +1,7 @@
 //! SevenZip archive format compress function
 
 use std::{
-    io::{BufWriter, Read, Seek, Write},
+    io::{BufWriter, ErrorKind, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
@@ -17,8 +17,8 @@ use crate::{
     list::{FileInArchive, ListFileType},
     utils::{
         BytesFmt, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, cd_into_same_dir_as,
-        copy_limited_decompression, create_dir_inside_root, is_same_file_as_output, resolve_extraction_conflict,
-        validate_dest_inside_root, validate_entry_path,
+        copy_limited_decompression_shared, create_dir_inside_root, is_same_file_as_output, max_decompressed_bytes,
+        resolve_extraction_conflict, validate_dest_inside_root, validate_entry_path,
     },
     warning,
 };
@@ -35,6 +35,8 @@ where
     let mut files_unpacked = 0;
     // The closure cannot return an ouch error so it is carried out here.
     let mut conflict_error = None;
+    // The limit counts the output of all entries together
+    let mut remaining = max_decompressed_bytes();
 
     let entry_extract_fn =
         |entry: &ArchiveEntry, reader: &mut dyn Read, _path: &PathBuf| -> Result<bool, sevenz_rust2::Error> {
@@ -89,7 +91,7 @@ where
 
                 let file = fs::OpenOptions::new().write(true).create_new(true).open(&dest)?;
                 let mut writer = BufWriter::new(file);
-                copy_limited_decompression(reader, &mut writer)?;
+                copy_limited_decompression_shared(reader, &mut writer, &mut remaining)?;
 
                 use filetime_creation as ft;
                 // Surface mtime-set failures as warnings so users know timestamps weren't preserved
@@ -165,6 +167,7 @@ pub fn build_archive<W>(
     writer: W,
     file_visibility_policy: FileVisibilityPolicy,
     password: Option<&[u8]>,
+    sandbox_active: bool,
 ) -> Result<W>
 where
     W: Write + Seek,
@@ -205,7 +208,14 @@ where
             info!("Compressing {}", PathFmt(path));
 
             // use metadata instead of symlink_metadata, 7z doesn't support symlinks
-            let metadata = path.metadata()?;
+            let metadata = match path.metadata() {
+                Ok(metadata) => metadata,
+                Err(err) if path.is_symlink() => {
+                    warning!("skipping broken symlink {}: {err}", PathFmt(path));
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
 
             let entry_name = path.to_str().ok_or_else(|| {
                 FinalError::with_title("7z requires that all entry names are valid UTF-8")
@@ -216,7 +226,18 @@ where
             let entry_data = if metadata.is_dir() {
                 None
             } else {
-                Some(fs::File::open(path)?)
+                match fs::File::open(path) {
+                    Ok(file) => Some(file),
+                    // The sandbox only allows reading the input and refuses link targets outside it
+                    Err(err) if sandbox_active && err.kind() == ErrorKind::PermissionDenied && path.is_symlink() => {
+                        warning!(
+                            "skipping symlink {}: its target cannot be read inside the sandbox, use --follow-symlinks to read it without the sandbox",
+                            PathFmt(path)
+                        );
+                        continue;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             };
 
             writer.push_archive_entry::<fs::File>(entry, entry_data)?;

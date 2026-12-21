@@ -283,8 +283,7 @@ where
                     let target_path = path.read_link()?;
 
                     let mut header = tar::Header::new_gnu();
-                    header.set_entry_type(tar::EntryType::Symlink);
-                    header.set_size(0);
+                    header.set_metadata_in_mode(&metadata, tar::HeaderMode::Complete);
 
                     builder.append_link(&mut header, &path, &target_path).map_err(|err| {
                         FinalError::with_title("Could not create archive")

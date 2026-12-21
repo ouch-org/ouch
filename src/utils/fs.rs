@@ -286,8 +286,22 @@ impl<R: Read> LimitedReader<R> {
 }
 
 pub fn copy_limited_decompression<R: Read, W: Write>(reader: R, writer: &mut W) -> io::Result<u64> {
-    let mut limited = LimitedReader::new(reader);
-    io::copy(&mut limited, writer)
+    copy_limited_decompression_shared(reader, writer, &mut max_decompressed_bytes())
+}
+
+/// Copies and subtracts the bytes from a limit that all entries of one archive share
+pub fn copy_limited_decompression_shared<R: Read, W: Write>(
+    reader: R,
+    writer: &mut W,
+    remaining: &mut u64,
+) -> io::Result<u64> {
+    let mut limited = LimitedReader {
+        inner: reader,
+        remaining: *remaining,
+    };
+    let copied = io::copy(&mut limited, writer);
+    *remaining = limited.remaining;
+    copied
 }
 
 impl<R: Read> Read for LimitedReader<R> {

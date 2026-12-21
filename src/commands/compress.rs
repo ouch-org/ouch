@@ -42,6 +42,7 @@ pub fn compress_files(
     file_visibility_policy: FileVisibilityPolicy,
     level: Option<i16>,
     password: Option<&[u8]>,
+    sandbox_active: bool,
 ) -> Result<bool> {
     // If the input files contain a directory, then the total size will be underestimated
     let write_error = Arc::new(OnceLock::new());
@@ -59,7 +60,14 @@ pub fn compress_files(
             let policy = file_visibility_policy;
             archive::zip::build_archive(&files, output_path, &mut file_writer, policy, follow_symlinks, password)?;
         } else {
-            archive::sevenz::build_archive(&files, output_path, &mut file_writer, file_visibility_policy, password)?;
+            archive::sevenz::build_archive(
+                &files,
+                output_path,
+                &mut file_writer,
+                file_visibility_policy,
+                password,
+                sandbox_active,
+            )?;
         }
         file_writer.flush()?;
         return Ok(true);
@@ -217,7 +225,14 @@ pub fn compress_files(
             }
 
             let mut vec_buffer = Cursor::new(vec![]);
-            archive::sevenz::build_archive(&files, output_path, &mut vec_buffer, file_visibility_policy, password)?;
+            archive::sevenz::build_archive(
+                &files,
+                output_path,
+                &mut vec_buffer,
+                file_visibility_policy,
+                password,
+                sandbox_active,
+            )?;
             vec_buffer.rewind()?;
             io::copy(&mut vec_buffer, &mut writer)?;
         }

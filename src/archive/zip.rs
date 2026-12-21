@@ -23,9 +23,9 @@ use crate::{
     list::{FileInArchive, ListFileType},
     utils::{
         BytesFmt, FileType, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, canonicalize,
-        cd_into_same_dir_as, copy_limited_decompression, create_dir_inside_root, create_symlink,
-        get_invalid_utf8_paths, is_same_file_as_output, pretty_format_list_of_paths, read_file_type,
-        resolve_extraction_conflict, validate_dest_inside_root, validate_symlink_target,
+        cd_into_same_dir_as, copy_limited_decompression_shared, create_dir_inside_root, create_symlink,
+        get_invalid_utf8_paths, is_same_file_as_output, max_decompressed_bytes, pretty_format_list_of_paths,
+        read_file_type, resolve_extraction_conflict, validate_dest_inside_root, validate_symlink_target,
     },
     warning,
 };
@@ -43,6 +43,8 @@ where
 {
     let mut files_unpacked = 0;
     let mut archive = ZipArchive::new(reader)?;
+    // The limit counts the output of all entries together
+    let mut remaining = max_decompressed_bytes();
 
     for idx in 0..archive.len() {
         let mut file = match password {
@@ -122,7 +124,7 @@ where
                     #[cfg(not(unix))]
                     let mut output_file = fs::OpenOptions::new().write(true).create_new(true).open(file_path)?;
                     {
-                        copy_limited_decompression(&mut file, &mut output_file)?;
+                        copy_limited_decompression_shared(&mut file, &mut output_file, &mut remaining)?;
                     }
                     set_last_modified_time(&file, &output_file)?;
                     #[cfg(unix)]
