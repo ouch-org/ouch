@@ -109,7 +109,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 None => (None, extension::extensions_from_path(&output_path)?),
             };
 
-            check::check_archive_formats_position(&formats, &output_path, formats_from_flag.as_deref())?;
+            check::check_archive_formats_position(&formats, &output_path)?;
             check::check_invalid_compression_with_non_archive_format(
                 &formats,
                 &output_path,
@@ -241,14 +241,14 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             let mut files_extensions: Vec<Vec<_>> = vec![];
 
             if let Some(format) = args.format {
-                let formats = parse_format_flag(&format)?;
+                let format = parse_format_flag(&format)?;
                 for path in files.iter() {
-                    check::check_archive_formats_position(&formats, path, Some(&format))?;
+                    check::check_archive_formats_position(&format, path)?;
                     let file_name = path.file_name().ok_or_else(|| Error::Custom {
                         reason: FinalError::with_title(format!("{} does not have a file name", PathFmt(path))),
                     })?;
                     files_output_paths.push(file_name.into());
-                    files_extensions.push(formats.clone());
+                    files_extensions.push(format.clone());
                 }
             } else {
                 for path in files.iter() {

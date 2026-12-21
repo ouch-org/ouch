@@ -2631,7 +2631,7 @@ fn compress_multiple_files_with_misplaced_archive_format_flag_reports_position()
         "should not suggest invalid --format tar.gz.tar: {stderr}"
     );
     assert!(
-        stderr.contains("remove the last 'tar' from '--format gz.tar'"),
+        stderr.contains("Otherwise, remove the last 'tar' from --format."),
         "unexpected stderr: {stderr}"
     );
     assert!(

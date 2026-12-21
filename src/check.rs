@@ -134,17 +134,8 @@ pub fn check_for_non_archive_formats(files: &[PathBuf], formats: &[Vec<Extension
 }
 
 /// Show error if archive format is not the first format in the chain.
-pub fn check_archive_formats_position(
-    formats: &[Extension],
-    output_path: &Path,
-    formats_from_flag: Option<&str>,
-) -> Result<()> {
+pub fn check_archive_formats_position(formats: &[Extension], output_path: &Path) -> Result<()> {
     if let Some(format) = formats.iter().skip(1).find(|format| format.is_archive()) {
-        let remove_from = match formats_from_flag {
-            Some(flag) => format!("'--format {flag}'"),
-            None => PathFmt(output_path).to_string(),
-        };
-
         let error = FinalError::with_title(format!("Cannot process {}", PathFmt(output_path)))
             .detail(format!("Found the format '{format}' in an incorrect position."))
             .detail(format!(
@@ -153,7 +144,7 @@ pub fn check_archive_formats_position(
             .hint(format!(
                 "'{format}' is an archive format and must be at the start of the extension, for example '{format}.gz'."
             ))
-            .hint(format!("Otherwise, remove the last '{format}' from {remove_from}."));
+            .hint(format!("Otherwise, remove the last '{format}' from --format."));
 
         return Err(error.into());
     }
