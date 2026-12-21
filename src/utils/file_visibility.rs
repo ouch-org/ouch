@@ -91,6 +91,8 @@ impl FileVisibilityPolicy {
         builder
             .git_exclude(self.read_git_exclude)
             .git_ignore(self.read_git_ignore)
+            // The global gitignore applies only with --gitignore, it also needs the home directory
+            .git_global(self.read_git_ignore)
             .ignore(self.read_ignore)
             .hidden(self.read_hidden)
             .follow_links(self.follow_symlinks);

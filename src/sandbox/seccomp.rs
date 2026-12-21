@@ -1,7 +1,12 @@
 //! Seccomp system call filter backend.
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-compile_error!("the seccomp feature supports only x86_64 and aarch64");
+#[cfg(not(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "loongarch64"
+)))]
+compile_error!("the seccomp feature supports only x86_64, aarch64, riscv64 and loongarch64");
 
 use libseccomp::{ScmpAction, ScmpArgCompare, ScmpCompareOp, ScmpFilterContext, ScmpSyscall, error::SeccompError};
 
@@ -24,6 +29,8 @@ const ALLOWED: &[&str] = &[
     "unlinkat",
     "linkat",
     "fchmod",
+    // Sparse tar holes and unrar size fixes
+    "ftruncate",
     "utimensat",
     "umask",
     "brk",
@@ -67,6 +74,17 @@ const ALLOWED_ARCH: &[&str] = &[
     "symlinkat",
     "fchmodat",
     "renameat",
+];
+
+// riscv64 and loongarch64 have only the *at variants and renameat2 in place of renameat
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+const ALLOWED_ARCH: &[&str] = &[
+    "faccessat",
+    "readlinkat",
+    "mkdirat",
+    "symlinkat",
+    "fchmodat",
+    "renameat2",
 ];
 
 // Newer calls that libc tries first get ENOSYS, which makes it fall back to older calls

@@ -81,7 +81,7 @@ clap_mangen = "0.3.0"
 default = ["unrar", "use_zlib", "use_zstd_thin", "bzip3"]
 use_zlib = ["flate2/zlib-rs", "gzp/deflate_rust", "zip/deflate-flate2-zlib-rs"]
 use_zstd_thin = ["zstd/thin"]
-# Restrict system calls in the sandbox, Linux on x86_64 and aarch64 only, needs libseccomp to build
+# Restrict system calls in the sandbox, Linux on x86_64, aarch64, riscv64 and loongarch64, needs libseccomp to build
 seccomp = ["dep:libseccomp"]
 
 # For generating binaries for releases
