@@ -152,7 +152,7 @@ impl CompressionFormat {
 }
 
 fn slice_to_extension(ext: &[u8]) -> Option<Extension> {
-    let formats: &[CompressionFormat] = match ext {
+    let formats: &[CompressionFormat] = match ext.to_ascii_lowercase().as_slice() {
         b"tar" | b"cbt" => [Tar].as_slice(),
         b"tgz" => [Tar, Gzip].as_slice(),
         b"tbz" | b"tbz2" => [Tar, Bzip].as_slice(),
@@ -327,6 +327,17 @@ pub fn build_archive_file_suggestion(path: &Path, suggested_extension: &str) -> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_extensions_are_case_insensitive() {
+        let (name, extensions) = separate_known_extensions_from_name(Path::new("Backup.TAR.Gz")).unwrap();
+
+        assert_eq!(name, Path::new("Backup"));
+        let formats: Vec<_> = extensions.iter().flat_map(|ext| &ext.compression_formats).collect();
+        assert_eq!(formats, [&Tar, &Gzip]);
+        // The user's spelling is kept for messages
+        assert_eq!(extensions[0].to_string(), "TAR");
+    }
+
     use super::*;
 
     #[test]
