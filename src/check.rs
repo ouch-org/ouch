@@ -144,11 +144,7 @@ pub fn check_archive_formats_position(formats: &[Extension], output_path: &Path)
             .hint(format!(
                 "'{format}' is an archive format and must be at the start of the extension, for example '{format}.gz'."
             ))
-            .hint(format!(
-                "Otherwise, remove the last '{}' from {}.",
-                format,
-                PathFmt(output_path)
-            ));
+            .hint(format!("Otherwise, remove the last '{format}' from --format."));
 
         return Err(error.into());
     }

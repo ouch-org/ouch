@@ -109,13 +109,13 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 None => (None, extension::extensions_from_path(&output_path)?),
             };
 
+            check::check_archive_formats_position(&formats, &output_path)?;
             check::check_invalid_compression_with_non_archive_format(
                 &formats,
                 &output_path,
                 &files,
                 formats_from_flag.as_deref(),
             )?;
-            check::check_archive_formats_position(&formats, &output_path)?;
 
             let output_is_input = output_path
                 .canonicalize()
