@@ -3,7 +3,7 @@
 use std::{
     fmt,
     io::{BufWriter, Write, stdout},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use self::tree::Tree;
@@ -70,7 +70,7 @@ pub fn list_files(
         for file in files {
             let FileInArchive { path, file_type, size } = file?;
             if let Some(depth) = list_options.depth
-                && path.components().count() as u32 > depth
+                && depth_of(&path) > depth
             {
                 continue;
             }
@@ -79,6 +79,12 @@ pub fn list_files(
         }
     }
     Ok(())
+}
+
+fn depth_of(path: &Path) -> u32 {
+    path.components()
+        .filter(|component| matches!(component, Component::Normal(_)))
+        .count() as u32
 }
 
 /// Print the leading size column used by `--show-size`.
@@ -253,6 +259,8 @@ mod tree {
                 &file_type,
                 false, // Always show targets in tree view, regardless of --quiet flag
             );
+
+            let depth = depth + super::depth_of(name.as_ref()) - 1;
 
             // Stop before descending past the requested depth
             if max_depth.is_some_and(|max| depth >= max) {
