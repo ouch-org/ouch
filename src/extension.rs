@@ -19,6 +19,7 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "zip",
     "bz",
     "bz2",
+    "bz3",
     "gz",
     "lz4",
     "xz",
