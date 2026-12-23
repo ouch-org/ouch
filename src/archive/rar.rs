@@ -105,6 +105,7 @@ fn extract_all(archive_path: &Path, output_folder: &Path, password: Option<&[u8]
     let archive = archive.open_for_processing()?;
 
     let mut first_err: Option<(PathBuf, i32)> = None;
+    let mut failed_entry = None;
     let mut unsafe_path: Option<(PathBuf, String)> = None;
 
     let cb_result = archive.extract_all_with_callback(output_folder, |event| match event {
@@ -117,7 +118,13 @@ fn extract_all(archive_path: &Path, output_folder: &Path, password: Option<&[u8]
                 true
             }
         }
-        ExtractEvent::Ok { .. } => true,
+        // Workaround because unrar reports Ok for a damaged entry too but removes its file
+        ExtractEvent::Ok { filename, .. } => {
+            if failed_entry.is_none() && fs::symlink_metadata(output_folder.join(&filename)).is_err() {
+                failed_entry = Some(filename);
+            }
+            true
+        }
         ExtractEvent::Err { filename, error_code } => {
             first_err = Some((filename, error_code));
             // Returning false cancels the rest of the extraction so any
@@ -151,6 +158,11 @@ fn extract_all(archive_path: &Path, output_folder: &Path, password: Option<&[u8]
         let inner = UnrarError::from(Code::from(code), When::Process).to_string();
         return Err(Error::Custom {
             reason: FinalError::with_title(format!("failed to extract {}", PathFmt(&path))).detail(inner),
+        });
+    }
+    if let (Err(err), Some(path)) = (&cb_result, failed_entry) {
+        return Err(Error::Custom {
+            reason: FinalError::with_title(format!("failed to extract {}", PathFmt(&path))).detail(err.to_string()),
         });
     }
     let _status = cb_result?;
