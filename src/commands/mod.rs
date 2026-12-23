@@ -109,13 +109,24 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 None => (None, extension::extensions_from_path(&output_path)?),
             };
 
+            check::check_archive_formats_position(&formats, &output_path)?;
             check::check_invalid_compression_with_non_archive_format(
                 &formats,
                 &output_path,
                 &files,
                 formats_from_flag.as_deref(),
             )?;
-            check::check_archive_formats_position(&formats, &output_path)?;
+
+            let output_is_input = output_path
+                .canonicalize()
+                .is_ok_and(|out| files.iter().any(|f| f.canonicalize().is_ok_and(|f| f == out)));
+            if output_is_input {
+                return Err(
+                    FinalError::with_title(format!("Cannot compress to {}", PathFmt(&output_path)))
+                        .detail("The output file is also one of the files to compress")
+                        .into(),
+                );
+            }
 
             let password = password_bytes(password.as_deref())?;
             // Refuse before the output exists, an unencrypted archive must never look encrypted
@@ -177,6 +188,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 file_visibility_policy,
                 level,
                 password,
+                sandbox_active,
             );
 
             if let Ok(true) = compress_result {
@@ -220,6 +232,8 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
         } => {
             let password = password_bytes(password.as_deref())?;
 
+            // Later volumes are read through the first one
+            let files = utils::without_later_volumes(files);
             if files.iter().any(|path| is_path_stdin(path)) {
                 utils::io::set_stdin_is_input();
             }
@@ -239,10 +253,23 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 }
             } else {
                 for path in files.iter() {
-                    let (output_path, mut extensions) = extension::separate_known_extensions_from_name(path)?;
+                    // The first volume archive.7z.001 is named like archive.7z when that name is valid
+                    let split_base = extension::split_7z_base(path);
+                    let (output_path, mut extensions) = match split_base
+                        .as_deref()
+                        .map(extension::separate_known_extensions_from_name)
+                    {
+                        Some(Ok(parsed)) => parsed,
+                        _ => extension::separate_known_extensions_from_name(path)?,
+                    };
                     let mut output_path = output_path.to_owned();
 
-                    match check::check_file_signature(path, &extensions, question_policy)? {
+                    match check::check_file_signature(
+                        path,
+                        &extensions,
+                        question_policy,
+                        QuestionAction::Decompression,
+                    )? {
                         CheckFileSignatureControlFlow::HaltProgram => return Ok(()),
                         CheckFileSignatureControlFlow::Continue => {}
                         CheckFileSignatureControlFlow::ChangeToDetectedExtension {
@@ -307,6 +334,12 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 for f in &files {
                     if !is_path_stdin(f) {
                         policy.allow_read(sandbox::canonicalize_for_sandbox(f));
+                    }
+                    for volume in utils::split_7z_volumes(f)? {
+                        policy.allow_read(sandbox::canonicalize_for_sandbox(&volume));
+                    }
+                    for volume in utils::rar_volumes(f) {
+                        policy.allow_read(sandbox::canonicalize_for_sandbox(&volume));
                     }
                 }
 
@@ -410,6 +443,8 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             password,
         } => {
             let password = password_bytes(password.as_deref())?;
+            // Later volumes are read through the first one
+            let files = utils::without_later_volumes(files);
             let mut formats = vec![];
 
             if let Some(format) = args.format {
@@ -419,9 +454,14 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 }
             } else {
                 for path in files.iter() {
-                    let mut extensions = extension::extensions_from_path(path)?;
+                    // The first volume archive.7z.001 is named like archive.7z when that name is valid
+                    let split_base = extension::split_7z_base(path);
+                    let mut extensions = match split_base.as_deref().map(extension::extensions_from_path) {
+                        Some(Ok(extensions)) => extensions,
+                        _ => extension::extensions_from_path(path)?,
+                    };
 
-                    match check::check_file_signature(path, &extensions, question_policy)? {
+                    match check::check_file_signature(path, &extensions, question_policy, QuestionAction::Listing)? {
                         CheckFileSignatureControlFlow::HaltProgram => return Ok(()),
                         CheckFileSignatureControlFlow::Continue => {}
                         CheckFileSignatureControlFlow::ChangeToDetectedExtension { new_extension, .. } => {
@@ -470,6 +510,12 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 let mut policy = SandboxPolicy::new();
                 for f in &files {
                     policy.allow_read(sandbox::canonicalize_for_sandbox(f));
+                    for volume in utils::split_7z_volumes(f)? {
+                        policy.allow_read(sandbox::canonicalize_for_sandbox(&volume));
+                    }
+                    for volume in utils::rar_volumes(f) {
+                        policy.allow_read(sandbox::canonicalize_for_sandbox(&volume));
+                    }
                 }
                 if let Some(spill_dir) = &rar_spill_dir {
                     let canon = sandbox::canonicalize_for_sandbox(spill_dir.path());

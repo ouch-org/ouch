@@ -6,7 +6,7 @@ authors = [
     "Vinícius Rodrigues Miguel <vrmiguel99@gmail.com>",
 ]
 edition = "2024"
-rust-version = "1.93.0"
+rust-version = "1.100.1"
 readme = "README.md"
 repository = "https://github.com/ouch-org/ouch"
 license = "MIT"
@@ -18,7 +18,7 @@ description = "A command-line utility for easily compressing and decompressing f
 brotli = "9.1.1"
 bstr = { version = "1.12.1", default-features = false, features = ["std"] }
 bzip2 = "0.6.1"
-bzip3 = { version = "0.12.0", features = ["bundled"], optional = true }
+bzip3 = { version = "0.13.1", features = ["bundled"], optional = true }
 clap = { version = "4.6.1", features = ["derive", "env"] }
 file_type_enum = "3.0.1"
 filetime_creation = "0.2"
@@ -32,11 +32,11 @@ indexmap = "2"
 is_executable = "1.0.5"
 libc = "0.2.186"
 lz4_flex = "0.14.0"
-lzma-rust2 = "0.24.0"
+lzma-rust2 = "0.27.0"
 num_cpus = "1.17.0"
 rayon = "1.12.0"
 same-file = "1.0.6"
-sevenz-rust2 = { version = "0.24.2", features = ["compress", "aes256"] }
+sevenz-rust2 = { version = "0.30.0", features = ["compress", "aes256"] }
 snap = "1.1.1"
 strum = { version = "0.28.0", features = ["derive"] }
 tar = "0.4.46"
@@ -46,12 +46,14 @@ unrar = { package = "unrar-ng", version = "0.7.6", optional = true }
 zip = { version = "9.2.1", default-features = false, features = [
     "time",
     "aes-crypto",
+    "bzip2",
+    "deflate64",
     "zstd",
 ] }
 zstd = { version = "0.14.3", default-features = false, features = ["zstdmt"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-landlock = "0.4.5"
+landlock = "0.4.8"
 
 [dev-dependencies]
 anyhow = "1.0.102"
@@ -59,16 +61,12 @@ assert_cmd = "2.2.1"
 glob = "0.3.3"
 infer = "0.22.0"
 insta = { version = "1.47.2", features = ["filters"] }
-itertools = "0.15.0"
+itertools = "0.16.0"
 memchr = "2.8.1"
 parse-display = "0.11.0"
 pretty_assertions = "1.4.1"
 proptest = "1.11.0"
-rand = { version = "0.9.4", default-features = false, features = [
-    "small_rng",
-    "std",
-    "os_rng",
-] }
+rand = { version = "0.10.5", default-features = false, features = ["std", "sys_rng"] }
 regex = "1.12.3"
 test-strategy = "0.4.5"
 

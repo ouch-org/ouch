@@ -3,11 +3,10 @@
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
-    cmp::Reverse,
     collections::HashMap,
     io::{self, prelude::*},
-    ops::Not,
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
 use fs_err as fs;
@@ -19,9 +18,9 @@ use crate::{
     info,
     list::{FileInArchive, ListFileType},
     utils::{
-        self, BytesFmt, FileType, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, canonicalize,
-        create_symlink, is_same_file_as_output, read_file_type, resolve_extraction_conflict, sanitize_archive_mode,
-        set_permission_mode, validate_dest_inside_root, validate_entry_path, validate_symlink_target,
+        self, BytesFmt, CreatedDirs, FileType, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, canonicalize,
+        create_symlink, is_same_file_as_output, read_file_type, resolve_extraction_conflict, validate_dest_inside_root,
+        validate_entry_path, validate_symlink_target, warn_skipping_special_file,
     },
     warning,
 };
@@ -34,15 +33,29 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
     archive.set_mask(*UMASK);
 
     let mut files_unpacked = 0;
-    let mut read_only_dirs_and_modes = Vec::new();
+    let mut dirs = CreatedDirs::new(output_folder);
 
     for entry in archive.entries()? {
         let mut entry = entry?;
 
+        // tar skips names with .. skip them here before an old file is replaced
+        if entry.path()?.components().any(|c| c == std::path::Component::ParentDir) {
+            warning!("Skipped {} because its path contains ..", PathFmt(&entry.path()?));
+            crate::utils::mark_entry_unextracted();
+            continue;
+        }
+
         // Set when the user renamed a file so the log can show the real path.
         let mut written = None;
 
-        match entry.header().entry_type() {
+        // Old headers mark a folder with a trailing slash like GNU tar and the tar crate read it
+        let is_old_dir = entry.header().as_ustar().is_none() && entry.path_bytes().ends_with(b"/");
+        let kind = match entry.header().entry_type() {
+            tar::EntryType::Regular if is_old_dir => tar::EntryType::Directory,
+            kind => kind,
+        };
+
+        match kind {
             tar::EntryType::Symlink => {
                 let raw_path = entry.path()?.into_owned();
                 let safe_relpath = validate_entry_path(&raw_path)?;
@@ -83,46 +96,37 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
                 fs::hard_link(&full_target_path, &dest)?;
                 written = Some(dest);
             }
-            tar::EntryType::Regular | tar::EntryType::GNUSparse => {
+            tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse => {
                 let raw_path = entry.path()?.into_owned();
                 let safe_relpath = validate_entry_path(&raw_path)?;
                 let full_path = output_folder.join(&safe_relpath);
 
                 validate_dest_inside_root(output_folder, &full_path)?;
+                // Parents made here are tracked because a later folder entry may set their mode and time
+                dirs.create(full_path.parent().unwrap_or(output_folder), None, None)?;
 
                 let Some(dest) = resolve_extraction_conflict(&full_path, question_policy)? else {
                     continue;
                 };
-
-                let dest = if dest == full_path {
-                    entry.unpack_in(output_folder)?;
-                    dest
+                let target = canonical_dest_inside_root(output_folder, &dest)?;
+                if entry.header().entry_type() == tar::EntryType::GNUSparse {
+                    // The tar crate keeps the holes of a sparse file
+                    entry.unpack(&target)?;
                 } else {
-                    let dest = canonical_dest_inside_root(output_folder, &dest)?;
-                    entry.unpack(&dest)?;
-                    dest
-                };
+                    write_file(&mut entry, &target)?;
+                }
                 written = Some(dest);
             }
             tar::EntryType::Directory => {
-                let original_mode = entry.header().mode()?;
-                let mode = sanitize_archive_mode(original_mode) & !*UMASK;
-                let is_writeable = (mode & 0o300) == 0o300;
-
-                // this is no-op when dir already exists, errs if a file with another type is found there
-                entry.unpack_in(output_folder)?;
-
-                if cfg!(unix) && is_writeable.not() {
-                    // We unpacked a read-only directory, make it writeable so that we can
-                    // create the files inside of it, by the end, restore the original mode
-                    let original_path = entry.path()?.to_path_buf();
-                    let safe_relpath = validate_entry_path(&original_path)?;
-                    let unpacked = output_folder.join(&safe_relpath);
-                    set_permission_mode(&unpacked, mode | 0o300)?;
-
-                    // Store the absolute path because the restore loop runs without changing directory.
-                    read_only_dirs_and_modes.push((unpacked, mode));
-                }
+                let safe_relpath = validate_entry_path(&entry.path()?)?;
+                let header = entry.header();
+                let mtime = header.mtime().ok().and_then(unix_time);
+                dirs.create(&output_folder.join(safe_relpath), Some(header.mode()?), mtime)?;
+            }
+            // Devices and fifos are not extracted so they exist only in the archive
+            tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo => {
+                crate::utils::mark_entry_unextracted();
+                continue;
             }
             _ => continue,
         }
@@ -140,19 +144,14 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
         files_unpacked += 1;
     }
 
-    // Restore original modes deepest first, a parent without search would block its children
-    if cfg!(unix) {
-        read_only_dirs_and_modes.sort_by_key(|(path, _)| Reverse(path.components().count()));
-        for (path, mode) in &read_only_dirs_and_modes {
-            set_permission_mode(path, *mode)?;
-        }
-    }
-
+    dirs.apply()?;
     Ok(files_unpacked)
 }
 
-/// List contents of `archive`, returning a vector of archive entries
-pub fn list_archive(mut archive: tar::Archive<impl Read>) -> Result<impl Iterator<Item = Result<FileInArchive>>> {
+/// List contents of `archive`, yielding each entry as soon as its header is read
+pub fn list_archive<R: Read>(
+    archive: &mut tar::Archive<R>,
+) -> Result<impl Iterator<Item = Result<FileInArchive>> + '_> {
     let entries = archive.entries()?.map(|file| {
         let file = file?;
         let path = file.path()?.into_owned();
@@ -161,7 +160,44 @@ pub fn list_archive(mut archive: tar::Archive<impl Read>) -> Result<impl Iterato
         Ok(FileInArchive { path, file_type, size })
     });
 
-    Ok(entries.collect::<Vec<_>>().into_iter())
+    Ok(entries)
+}
+
+/// Write a file with its final mode from the start like GNU tar and bsdtar
+fn write_file(entry: &mut tar::Entry<impl Read>, dest: &Path) -> Result<()> {
+    let mtime = entry.header().mtime().ok().and_then(unix_time);
+    #[cfg(unix)]
+    let mut file = {
+        use fs_err::os::unix::fs::OpenOptionsExt;
+
+        use crate::utils::sanitize_archive_mode;
+
+        // An invalid mode field gets the default mode like GNU tar does
+        let mode = entry.header().mode().map_or(0o666, sanitize_archive_mode);
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(dest)?
+    };
+    #[cfg(not(unix))]
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(dest)?;
+    io::copy(entry, &mut file)?;
+    if let Some(mtime) = mtime {
+        file.file()
+            .set_times(std::fs::FileTimes::new().set_accessed(mtime).set_modified(mtime))?;
+    }
+    Ok(())
+}
+
+fn unix_time(secs: u64) -> Option<SystemTime> {
+    // Times before 1970 are stored as negative numbers
+    let secs = secs as i64;
+    let duration = Duration::from_secs(secs.unsigned_abs());
+    match secs >= 0 {
+        true => SystemTime::UNIX_EPOCH.checked_add(duration),
+        false => SystemTime::UNIX_EPOCH.checked_sub(duration),
+    }
 }
 
 fn get_file_type(header: &tar::Header, file: &tar::Entry<impl Read>) -> Result<ListFileType> {
@@ -207,6 +243,20 @@ where
         for entry in iter {
             let path = entry?;
 
+            let (metadata, file_type) = {
+                if follow_symlinks {
+                    (path.metadata()?, read_file_type(canonicalize(&path)?)?)
+                } else {
+                    (path.symlink_metadata()?, read_file_type(&path)?)
+                }
+            };
+
+            // Skip special files before anything opens the path, opening a fifo blocks
+            let Some(file_type) = file_type else {
+                warn_skipping_special_file(&path);
+                continue;
+            };
+
             // Avoid compressing the output file into itself
             if let Ok(handle) = output_handle.as_ref()
                 && is_same_file_as_output(&path, handle)
@@ -216,14 +266,6 @@ where
             }
 
             info!("Compressing {}", PathFmt(&path));
-
-            let (metadata, file_type) = {
-                if follow_symlinks {
-                    (path.metadata()?, read_file_type(canonicalize(&path)?)?)
-                } else {
-                    (path.symlink_metadata()?, read_file_type(&path)?)
-                }
-            };
 
             // Treat unix hardlinks (ignore directory, since user-created directory hard links are
             // not a thing)
@@ -258,7 +300,7 @@ where
             match file_type {
                 FileType::Regular => {
                     let mut file = fs::File::open(&path)?;
-                    builder.append_file(&path, file.file_mut()).map_err(|err| {
+                    append_regular_file(&mut builder, &path, file.file_mut()).map_err(|err| {
                         FinalError::with_title("Could not create archive")
                             .detail("Unexpected error while trying to read file")
                             .detail(format!("Error: {err}"))
@@ -271,8 +313,7 @@ where
                     let target_path = path.read_link()?;
 
                     let mut header = tar::Header::new_gnu();
-                    header.set_entry_type(tar::EntryType::Symlink);
-                    header.set_size(0);
+                    header.set_metadata_in_mode(&metadata, tar::HeaderMode::Complete);
 
                     builder.append_link(&mut header, &path, &target_path).map_err(|err| {
                         FinalError::with_title("Could not create archive")
@@ -285,4 +326,39 @@ where
     }
 
     Ok(builder.into_inner()?)
+}
+
+/// Append a file with exactly the size written in its header.
+fn append_regular_file<W: Write>(
+    builder: &mut tar::Builder<W>,
+    path: &Path,
+    file: &mut std::fs::File,
+) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    let size = metadata.len();
+    // The tar crate keeps the holes of sparse files
+    if has_holes(file, size)? {
+        return builder.append_file(path, file);
+    }
+    let mut header = tar::Header::new_gnu();
+    header.set_metadata_in_mode(&metadata, tar::HeaderMode::Complete);
+    // A file that shrinks while read gets zero padding and a file that grows is cut as bsdtar does
+    let data = file.take(size).chain(io::repeat(0)).take(size);
+    builder.append_data(&mut header, path, data)
+}
+
+// The tar crate looks for holes only on these systems
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+fn has_holes(file: &mut std::fs::File, size: u64) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: lseek only moves the offset of this open descriptor
+    let hole = unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_HOLE) };
+    file.rewind()?;
+    Ok(u64::try_from(hole).is_ok_and(|hole| hole < size))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+fn has_holes(_file: &mut std::fs::File, _size: u64) -> io::Result<bool> {
+    Ok(false)
 }

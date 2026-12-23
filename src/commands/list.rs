@@ -12,8 +12,8 @@ use crate::{
     list::{self, FileInArchive, ListOptions},
     non_archive::lz4::MultiFrameLz4Decoder,
     utils::{
-        LZMA_MEMLIMIT_BYTES, LimitedReader, copy_limited_decompression, io::lock_and_flush_output_stdio,
-        user_wants_to_continue,
+        LZMA_MEMLIMIT_KB, LimitedReader, MultiVolumeReader, copy_limited_decompression,
+        io::lock_and_flush_output_stdio, split_7z_volumes, user_wants_to_continue,
     },
 };
 
@@ -62,11 +62,7 @@ pub fn list_archive_contents(
                     Box::new(bzip3::read::Bz3Decoder::new(decoder)?)
                 }
                 Lz4 => Box::new(MultiFrameLz4Decoder::new(decoder)),
-                Lzma => Box::new(lzma_rust2::LzmaReader::new_mem_limit(
-                    decoder,
-                    LZMA_MEMLIMIT_BYTES,
-                    None,
-                )?),
+                Lzma => Box::new(lzma_rust2::LzmaReader::new_mem_limit(decoder, LZMA_MEMLIMIT_KB, None)?),
                 Xz => Box::new(lzma_rust2::XzReader::new(decoder, true)),
                 Lzip => Box::new(lzma_rust2::LzipReader::new(decoder)),
                 Snappy => Box::new(snap::read::FrameDecoder::new(decoder)),
@@ -87,10 +83,12 @@ pub fn list_archive_contents(
     }
 
     let archive_format = misplaced_archive_format.unwrap_or(formats[0]);
-    let files: Box<dyn Iterator<Item = Result<FileInArchive>>> = match archive_format {
+    // The tar entries iterator borrows the archive, which has to outlive it
+    let mut tar_archive;
+    let files: Box<dyn Iterator<Item = Result<FileInArchive>> + '_> = match archive_format {
         Tar => {
-            let limited = LimitedReader::new(reader);
-            Box::new(crate::archive::tar::list_archive(tar::Archive::new(limited))?)
+            tar_archive = tar::Archive::new(LimitedReader::new(reader));
+            Box::new(crate::archive::tar::list_archive(&mut tar_archive)?)
         }
         Zip => {
             if formats.len() > 1 {
@@ -98,7 +96,7 @@ pub fn list_archive_contents(
                 let _locks = lock_and_flush_output_stdio();
 
                 warn_user_about_loading_zip_in_memory();
-                if !user_wants_to_continue(archive_path, question_policy, QuestionAction::Decompression)? {
+                if !user_wants_to_continue(archive_path, question_policy, QuestionAction::Listing)? {
                     return Ok(());
                 }
             }
@@ -138,7 +136,7 @@ pub fn list_archive_contents(
                 // Make thread own locks to keep output messages adjacent
                 let locks = lock_and_flush_output_stdio();
                 warn_user_about_loading_sevenz_in_memory();
-                if !user_wants_to_continue(archive_path, question_policy, QuestionAction::Decompression)? {
+                if !user_wants_to_continue(archive_path, question_policy, QuestionAction::Listing)? {
                     return Ok(());
                 }
                 drop(locks);
@@ -150,7 +148,13 @@ pub fn list_archive_contents(
                 Box::new(archive::sevenz::list_archive(io::Cursor::new(vec), password)?)
             } else {
                 // If it's the only format, we can read the archive directly.
-                Box::new(archive::sevenz::list_archive(fs::File::open(archive_path)?, password)?)
+                let volumes = split_7z_volumes(archive_path)?;
+                if volumes.is_empty() {
+                    Box::new(archive::sevenz::list_archive(fs::File::open(archive_path)?, password)?)
+                } else {
+                    let reader = BufReader::with_capacity(BUFFER_CAPACITY, MultiVolumeReader::open(&volumes)?);
+                    Box::new(archive::sevenz::list_archive(reader, password)?)
+                }
             }
         }
         Gzip | Bzip | Bzip3 | Lz4 | Lzma | Xz | Lzip | Snappy | Zstd | Brotli => {

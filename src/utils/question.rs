@@ -39,6 +39,8 @@ pub enum QuestionAction {
     Compression,
     /// question called from a decompression function
     Decompression,
+    /// question called from a listing function
+    Listing,
 }
 
 #[derive(Default)]
@@ -68,6 +70,7 @@ pub fn user_wants_to_overwrite(
         QuestionPolicy::AlwaysYes => match question_action {
             QuestionAction::Decompression => Ok(Op::Merge),
             QuestionAction::Compression => Ok(Op::Overwrite),
+            QuestionAction::Listing => unreachable!("Listing cannot create file conflicts"),
         },
         QuestionPolicy::AlwaysNo => Ok(Op::Cancel),
         QuestionPolicy::Ask => prompt_user_for_file_conflict_resolution(path, question_action),
@@ -110,6 +113,7 @@ pub fn prompt_user_for_file_conflict_resolution(
             ],
         )
         .ask(),
+        QuestionAction::Listing => unreachable!("Listing cannot create file conflicts"),
     }
 }
 
@@ -126,7 +130,13 @@ pub fn create_file_or_prompt_on_conflict(
 ) -> Result<Option<(fs::File, PathBuf)>> {
     let path = path.to_owned();
 
-    match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // Only the owner can open the file until it gets its final mode
+    #[cfg(unix)]
+    fs_err::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+
+    match options.open(&path) {
         Ok(file) => return Ok(Some((file, path))),
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(Error::from(e)),
 
@@ -159,7 +169,11 @@ pub fn create_file_or_prompt_on_conflict(
         FileConflictOperation::Rename => utils::find_available_filename_by_renaming(&path)?,
     };
 
-    let file = fs::File::create(&path_to_create_file)?;
+    let file = options
+        .create_new(false)
+        .create(true)
+        .truncate(true)
+        .open(&path_to_create_file)?;
     Ok(Some((file, path_to_create_file)))
 }
 
@@ -176,6 +190,7 @@ pub fn user_wants_to_continue(
             let action = match question_action {
                 QuestionAction::Compression => "compress",
                 QuestionAction::Decompression => "decompress",
+                QuestionAction::Listing => "list",
             };
             let path = format!("{}", PathFmt(path));
             let path = Some(&*path);
@@ -339,9 +354,12 @@ impl<'a> Confirmation<'a> {
         };
 
         if is_stdin_dev_null()? {
-            eprintln!("{message}");
-            eprintln!("Stdin is null, can't read user input (bypass with --yes, but be careful)");
-            return Ok(false);
+            // stdin is /dev/null so the prompt cannot be answered; fail instead of silently skipping
+            let error = FinalError::with_title("Cannot read input to answer a question")
+                .detail(format!("Tried to ask: \"{message}\""))
+                .detail("Stdin is connected to /dev/null, so the prompt cannot be answered.")
+                .hint("If using Ouch in scripting, consider using `--yes` and `--no`.");
+            return Err(error.into());
         }
 
         let _locks = lock_and_flush_output_stdio()?;

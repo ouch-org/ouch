@@ -262,3 +262,34 @@ fn ui_test_err_decompress_rar_file_name_too_long() {
     let output = run_ouch("ouch decompress long-filename.rar", dir).replace(&"a".repeat(300), "<LONG_NAME>");
     ui!(output);
 }
+
+#[test]
+fn ui_test_err_decompress_split_7z_missing_volume() {
+    let (_dropper, dir) = testdir().unwrap();
+
+    utils::create_split_7z(dir, &["archive.7z"]);
+    std::fs::remove_file(dir.join("archive.7z.002")).unwrap();
+
+    ui!(run_ouch("ouch decompress archive.7z.001 archive.7z.003", dir));
+}
+
+#[test]
+fn ui_test_ok_decompress_directory_created_message_is_uniform_across_formats() {
+    let (_dropper, dir) = testdir().unwrap();
+
+    //prepare
+    let empty_dir = dir.join("empty");
+    std::fs::create_dir(&empty_dir).unwrap();
+    create_files_in(dir, &["input.txt"]);
+
+    for archive in ["output.zip", "output.tar.gz", "output.7z"] {
+        run_ouch(&format!("ouch compress empty input.txt {archive}"), dir);
+
+        let output = run_ouch(&format!("ouch decompress {archive} --yes"), dir);
+        assert!(
+            output.contains("Directory \"output/empty\" created")
+                || output.contains("Directory \"output\\empty\" created"),
+            "decompressing {archive} should report the created directory like the other formats, got:\n{output}"
+        );
+    }
+}
