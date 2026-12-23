@@ -410,6 +410,24 @@ pub fn is_broken_symlink_error(error: &io::Error, path: &Path) -> bool {
 /// Try to detect the file extension by looking for known magic strings
 /// Source: <https://en.wikipedia.org/wiki/List_of_file_signatures>
 pub fn try_infer_format(path: &Path) -> Option<CompressionFormat> {
+    let buf = {
+        let mut buf = [0; 270];
+
+        // Error cause will be ignored, so use std::fs instead of fs_err
+        let result = std::fs::File::open(path).map(|mut file| file.read(&mut buf));
+
+        // In case of file open or read failure, could not infer a extension
+        if result.is_err() {
+            return None;
+        }
+        buf
+    };
+
+    try_infer_format_from_bytes(&buf)
+}
+
+/// Same as [`try_infer_format`], but looks at the start of an already read buffer.
+pub fn try_infer_format_from_bytes(buf: &[u8]) -> Option<CompressionFormat> {
     fn is_zip(buf: &[u8]) -> bool {
         buf.len() >= 3
             && buf[..=1] == [0x50, 0x4B]
@@ -459,44 +477,31 @@ pub fn try_infer_format(path: &Path) -> Option<CompressionFormat> {
         buf.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])
     }
 
-    let buf = {
-        let mut buf = [0; 270];
-
-        // Error cause will be ignored, so use std::fs instead of fs_err
-        let result = std::fs::File::open(path).map(|mut file| file.read(&mut buf));
-
-        // In case of file open or read failure, could not infer a extension
-        if result.is_err() {
-            return None;
-        }
-        buf
-    };
-
-    if is_zip(&buf) {
+    if is_zip(buf) {
         Some(CompressionFormat::Zip)
-    } else if is_tar(&buf) {
+    } else if is_tar(buf) {
         Some(CompressionFormat::Tar)
-    } else if is_gz(&buf) {
+    } else if is_gz(buf) {
         Some(CompressionFormat::Gzip)
-    } else if is_bz2(&buf) {
+    } else if is_bz2(buf) {
         Some(CompressionFormat::Bzip)
-    } else if is_bz3(&buf) {
+    } else if is_bz3(buf) {
         Some(CompressionFormat::Bzip3)
-    } else if is_lzma(&buf) {
+    } else if is_lzma(buf) {
         Some(CompressionFormat::Lzma)
-    } else if is_xz(&buf) {
+    } else if is_xz(buf) {
         Some(CompressionFormat::Xz)
-    } else if is_lzip(&buf) {
+    } else if is_lzip(buf) {
         Some(CompressionFormat::Lzip)
-    } else if is_lz4(&buf) {
+    } else if is_lz4(buf) {
         Some(CompressionFormat::Lz4)
-    } else if is_sz(&buf) {
+    } else if is_sz(buf) {
         Some(CompressionFormat::Snappy)
-    } else if is_zst(&buf) {
+    } else if is_zst(buf) {
         Some(CompressionFormat::Zstd)
-    } else if is_rar(&buf) {
+    } else if is_rar(buf) {
         Some(CompressionFormat::Rar)
-    } else if is_sevenz(&buf) {
+    } else if is_sevenz(buf) {
         Some(CompressionFormat::SevenZip)
     } else {
         None
@@ -622,6 +627,15 @@ mod tests {
         let path = dir.path().join("a.bin");
         std::fs::write(&path, b"random bytes here").unwrap();
         assert_eq!(try_infer_format(&path), None);
+    }
+
+    #[test]
+    fn try_infer_format_from_bytes_recognizes_gzip_magic() {
+        assert_eq!(
+            try_infer_format_from_bytes(&[0x1F, 0x8B, 0x08, 0x00]),
+            Some(CompressionFormat::Gzip)
+        );
+        assert_eq!(try_infer_format_from_bytes(b"plain text"), None);
     }
 
     #[test]
