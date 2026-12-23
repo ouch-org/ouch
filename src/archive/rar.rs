@@ -13,7 +13,10 @@ use crate::{
     error::{Error, FinalError, Result},
     info,
     list::{FileInArchive, ListFileType},
-    utils::{BytesFmt, PathFmt, resolve_extraction_conflict, validate_entry_path},
+    utils::{
+        BytesFmt, CreatedDirs, PathFmt, canonical_dest_inside_root, resolve_extraction_conflict, set_permission_mode,
+        validate_dest_inside_root, validate_entry_path,
+    },
     warning,
 };
 
@@ -27,30 +30,64 @@ pub fn unpack_archive(
     // Rar reference records need a full extraction pass to resolve.
     fs::create_dir_all(output_folder)?;
     let staging = tempfile::Builder::new()
-        .prefix(".ouch-rar-")
+        .prefix(".ouch-tmp-")
         .tempdir_in(output_folder)?;
+    // Other users must not reach the files unrar first writes with the default mode
+    set_permission_mode(staging.path(), 0o700)?;
+    // OUCH_MAX_DECOMPRESSED_BYTES does not limit RAR entries because UnRAR writes them itself
     extract_all(archive_path, staging.path(), password)?;
-    move_into_place(staging.path(), staging.path(), output_folder, question_policy)
+    let mut dirs = CreatedDirs::new(output_folder);
+    let files_unpacked = move_into_place(
+        staging.path(),
+        staging.path(),
+        output_folder,
+        &mut dirs,
+        question_policy,
+    )?;
+    dirs.apply()?;
+    Ok(files_unpacked)
 }
 
 /// Move each staged entry into `output_folder` at the same relative path.
-fn move_into_place(root: &Path, dir: &Path, output_folder: &Path, question_policy: QuestionPolicy) -> Result<u64> {
+fn move_into_place(
+    root: &Path,
+    dir: &Path,
+    output_folder: &Path,
+    dirs: &mut CreatedDirs,
+    question_policy: QuestionPolicy,
+) -> Result<u64> {
     let mut files_unpacked = 0;
     for entry in fs::read_dir(dir)? {
         let source = entry?.path();
         let dest = output_folder.join(source.strip_prefix(root).expect("child of staging root"));
 
-        if fs::symlink_metadata(&source)?.is_dir() {
-            std::fs::create_dir_all(&dest).map_err(|err| Error::Custom {
-                reason: FinalError::with_title(format!("failed to create {}", PathFmt(&dest))).detail(err.to_string()),
-            })?;
-            files_unpacked += move_into_place(root, &source, output_folder, question_policy)?;
+        validate_dest_inside_root(output_folder, &dest)?;
+
+        let metadata = fs::symlink_metadata(&source)?;
+        if metadata.is_dir() {
+            #[cfg(unix)]
+            let mode = Some(std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()));
+            #[cfg(not(unix))]
+            let mode = None;
+            dirs.create(&dest, mode, metadata.modified().ok())?;
+            info!("Directory {} created", PathFmt(&dest));
+            // unrar set the stored mode and entries cannot be moved out of a read-only folder
+            set_permission_mode(&source, 0o700)?;
+            files_unpacked += 1 + move_into_place(root, &source, output_folder, dirs, question_policy)?;
         } else if let Some(target) = resolve_extraction_conflict(&dest, question_policy)? {
-            let size = fs::symlink_metadata(&source)?.len();
-            std::fs::rename(&source, &target).map_err(|err| Error::Custom {
-                reason: FinalError::with_title(format!("failed to extract {}", PathFmt(&target)))
-                    .detail(err.to_string()),
-            })?;
+            let target = canonical_dest_inside_root(output_folder, &target)?;
+            // unrar sets the stored mode with special bits and without the umask
+            #[cfg(unix)]
+            if metadata.is_file() {
+                use std::os::unix::fs::PermissionsExt;
+
+                use crate::utils::sanitize_archive_mode;
+
+                let mode = sanitize_archive_mode(metadata.permissions().mode()) & !*crate::UMASK;
+                set_permission_mode(&source, mode)?;
+            }
+            let size = metadata.len();
+            fs::rename(&source, &target)?;
             info!("extracted ({}) {}", BytesFmt(size), PathFmt(&target));
             files_unpacked += 1;
         }

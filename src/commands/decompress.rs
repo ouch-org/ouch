@@ -18,10 +18,11 @@ use crate::{
     info, info_accessible,
     non_archive::lz4::MultiFrameLz4Decoder,
     utils::{
-        BytesFmt, LZMA_MEMLIMIT_BYTES, LimitedReader, PathFmt, copy_limited_decompression, file_size,
+        BytesFmt, LZMA_MEMLIMIT_KB, LimitedReader, MultiVolumeReader, PathFmt, copy_limited_decompression, file_size,
         io::{ReadSeek, lock_and_flush_output_stdio},
-        is_path_stdin, resolve_path_conflict, user_wants_to_continue,
+        is_path_stdin, resolve_path_conflict, set_permission_mode, split_7z_volumes, user_wants_to_continue,
     },
+    warning,
 };
 
 pub struct DecompressOptions<'a> {
@@ -69,7 +70,8 @@ pub fn prepare_decompress_target(
         let name = output_file_path.file_name().unwrap_or_default().to_os_string();
         let file_target = output_dir.join(&name);
         let claimed = claimed_targets.contains(&file_target);
-        let resolved = if !claimed && !file_target.fs_err_try_exists()? {
+        // symlink_metadata makes a symlink in the way a conflict, not a path to write through
+        let resolved = if !claimed && fs::symlink_metadata(&file_target).is_err() {
             file_target
         } else if let Some(p) = resolve_path_conflict(&file_target, question_policy, QuestionAction::Decompression)? {
             p
@@ -98,10 +100,12 @@ pub fn prepare_decompress_target(
         output_file_path.with_extension("")
     };
     let is_cwd = target == *INITIAL_CURRENT_DIR;
-    // merging several inputs into the CWD is intentional so the claimed check skips it
-    let claimed_by_earlier_input = !is_cwd && claimed_targets.contains(&target);
-    let is_valid = !claimed_by_earlier_input
-        && (is_cwd || !target.fs_err_try_exists()? || (target.is_dir() && target.read_dir()?.next().is_none()));
+    // The claimed check skips the CWD and the --dir directory because several inputs merge there on purpose
+    let claimed_by_earlier_input = !is_cwd && !output_dir_was_explicit && claimed_targets.contains(&target);
+    let existing = fs::symlink_metadata(&target).ok();
+    // a symlink is never a valid target, writing into it would leave the output directory
+    let is_empty_dir = existing.as_ref().is_some_and(|md| md.is_dir()) && target.read_dir()?.next().is_none();
+    let is_valid = !claimed_by_earlier_input && (is_cwd || existing.is_none() || is_empty_dir);
 
     let resolved = if is_valid {
         target
@@ -134,6 +138,12 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
 
     let input_is_stdin = is_path_stdin(options.input_file_path);
     let (first_extension, extensions) = split_first_compression_format(&options.formats);
+    // A split 7z archive is read and removed with all of its volumes
+    let volumes = if first_extension == SevenZip && extensions.is_empty() {
+        split_7z_volumes(options.input_file_path)?
+    } else {
+        Vec::new()
+    };
 
     // Grab previous decoder and wrap it inside of a new one
     let chain_reader_decoder = |format: &CompressionFormat, decoder: Box<dyn Read>| -> Result<Box<dyn Read>> {
@@ -147,11 +157,7 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
                 Box::new(bzip3::read::Bz3Decoder::new(decoder)?)
             }
             Lz4 => Box::new(MultiFrameLz4Decoder::new(decoder)),
-            Lzma => Box::new(lzma_rust2::LzmaReader::new_mem_limit(
-                decoder,
-                LZMA_MEMLIMIT_BYTES,
-                None,
-            )?),
+            Lzma => Box::new(lzma_rust2::LzmaReader::new_mem_limit(decoder, LZMA_MEMLIMIT_KB, None)?),
             Xz => Box::new(lzma_rust2::XzReader::new(decoder, true)),
             Lzip => Box::new(lzma_rust2::LzipReader::new(decoder)),
             Snappy => Box::new(snap::read::FrameDecoder::new(decoder)),
@@ -184,6 +190,9 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
         return Ok(());
     };
 
+    // count entries not extracted so --remove only deletes after a full unpack
+    crate::utils::reset_unextracted_entries();
+
     let control_flow = match first_extension {
         Gzip | Bzip | Bzip3 | Lz4 | Lzma | Xz | Lzip | Snappy | Zstd | Brotli => {
             let reader = create_decoder_up_to_first_extension()?;
@@ -197,6 +206,34 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
             };
 
             let final_output_path = dir.join(file_name);
+            #[cfg(unix)]
+            let mut writer = {
+                use std::os::unix::fs::PermissionsExt;
+
+                use fs_err::os::unix::fs::OpenOptionsExt;
+                // The output keeps the exact mode of the compressed file without special bits
+                let mode = match input_is_stdin {
+                    true => None,
+                    false => Some(fs::metadata(options.input_file_path)?.permissions().mode() & 0o777),
+                };
+                // An old output is replaced because it can be read-only
+                if let Err(err) = fs::remove_file(&final_output_path)
+                    && err.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(err.into());
+                }
+                let file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(mode.unwrap_or(0o666))
+                    .open(&final_output_path)?;
+                // The mode is set again because the umask applies when the file is created
+                if let Some(mode) = mode {
+                    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                }
+                file
+            };
+            #[cfg(not(unix))]
             let mut writer = fs::File::create(&final_output_path)?;
             io::copy(&mut reader, &mut writer)?;
             ControlFlow::Continue(DecompressionSummary::NonArchive {
@@ -231,6 +268,8 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
                 // Make thread own locks to keep output messages adjacent
                 let locks = lock_and_flush_output_stdio();
                 memory_warning_fn();
+                // The question flushes the logger itself which waits forever while this thread holds the locks
+                drop(locks);
                 if !user_wants_to_continue(
                     options.input_file_path,
                     options.question_policy,
@@ -238,12 +277,16 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
                 )? {
                     return Ok(());
                 }
-                drop(locks);
 
                 let mut vec = vec![];
                 // Bomb cap: abort if the in-memory decompressed image exceeds the limit
                 copy_limited_decompression(create_decoder_up_to_first_extension()?, &mut vec)?;
                 Box::new(io::Cursor::new(vec))
+            } else if !volumes.is_empty() {
+                Box::new(BufReader::with_capacity(
+                    BUFFER_CAPACITY,
+                    MultiVolumeReader::open(&volumes)?,
+                ))
             } else {
                 Box::new(BufReader::with_capacity(
                     BUFFER_CAPACITY,
@@ -260,7 +303,7 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
         Rar => {
             let unpack_fn: Box<dyn FnOnce(&Path) -> Result<u64>> = if options.formats.len() > 1 || input_is_stdin {
                 // unrar's C API needs a path; spill the decoded stream into the wrapper dir.
-                let mut temp_file = tempfile::Builder::new().prefix(".ouch-rar-").tempfile_in(&dir)?;
+                let mut temp_file = tempfile::Builder::new().prefix(".ouch-tmp-").tempfile_in(&dir)?;
                 copy_limited_decompression(create_decoder_up_to_first_extension()?, &mut temp_file)?;
                 Box::new(move |output_dir| {
                     crate::archive::rar::unpack_archive(
@@ -325,8 +368,22 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
     }
 
     if !input_is_stdin && options.remove {
-        fs::remove_file(options.input_file_path)?;
-        info!("Removed input file {}", PathFmt(options.input_file_path));
+        if crate::utils::unextracted_entries() == 0 {
+            let inputs = if volumes.is_empty() {
+                vec![options.input_file_path.to_path_buf()]
+            } else {
+                volumes
+            };
+            for path in &inputs {
+                fs::remove_file(path)?;
+                info!("Removed input file {}", PathFmt(path));
+            }
+        } else {
+            warning!(
+                "Kept input file {} because some entries were not extracted",
+                PathFmt(options.input_file_path)
+            );
+        }
     }
 
     Ok(())
@@ -377,6 +434,19 @@ fn deduplicate_basename_wrapper(wrapper: &Path) -> Result<()> {
 
     // Promote inner entries one level up, all writes stay inside `wrapper`.
     let inner_dir = only_file_in_dir.path();
+    let permissions = fs::symlink_metadata(wrapper)?.permissions();
+    // The wrapper takes the mode and time of the inner folder but never a looser mode than it had
+    #[cfg(unix)]
+    let (permissions, modified) = {
+        use std::os::unix::fs::PermissionsExt;
+        let inner = fs::symlink_metadata(&inner_dir)?;
+        let mode = permissions.mode() & inner.permissions().mode();
+        (std::fs::Permissions::from_mode(mode), inner.modified()?)
+    };
+    // No other user can swap entries while they move
+    set_permission_mode(wrapper, 0o700)?;
+    // Entries cannot be moved out of a read-only folder
+    set_permission_mode(&inner_dir, 0o700)?;
 
     let mut staged: Option<tempfile::TempPath> = None;
     for entry in fs::read_dir(&inner_dir)? {
@@ -385,14 +455,14 @@ fn deduplicate_basename_wrapper(wrapper: &Path) -> Result<()> {
         if name == wrapper_name {
             // Stage under a random name to avoid colliding with the still-existing inner dir.
             let tmp = tempfile::Builder::new()
-                .prefix(".ouch-")
+                .prefix(".ouch-tmp-")
                 .tempfile_in(wrapper)?
                 .into_temp_path();
             fs::remove_file(&tmp)?;
-            fs::rename(entry.path(), &tmp)?;
+            move_entry(&entry, &tmp)?;
             staged = Some(tmp);
         } else {
-            fs::rename(entry.path(), wrapper.join(name))?;
+            move_entry(&entry, &wrapper.join(name))?;
         }
     }
 
@@ -401,7 +471,23 @@ fn deduplicate_basename_wrapper(wrapper: &Path) -> Result<()> {
         fs::rename(&tmp, wrapper.join(wrapper_name))?;
         let _ = tmp.keep();
     }
+    #[cfg(unix)]
+    fs::File::open(wrapper)?.file().set_modified(modified)?;
+    fs::set_permissions(wrapper, permissions)?;
 
+    Ok(())
+}
+
+/// Rename an entry and give a folder the write access it needs to move to another parent
+fn move_entry(entry: &fs::DirEntry, target: &Path) -> Result<()> {
+    if !entry.file_type()?.is_dir() {
+        fs::rename(entry.path(), target)?;
+        return Ok(());
+    }
+    let permissions = entry.metadata()?.permissions();
+    set_permission_mode(&entry.path(), 0o700)?;
+    fs::rename(entry.path(), target)?;
+    fs::set_permissions(target, permissions)?;
     Ok(())
 }
 

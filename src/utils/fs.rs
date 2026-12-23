@@ -2,9 +2,12 @@
 
 use std::{
     borrow::Cow,
+    cmp::Reverse,
+    collections::HashMap,
     env,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use fs_err::{self as fs, PathExt};
@@ -35,6 +38,19 @@ pub fn resolve_path_conflict(
     question_policy: QuestionPolicy,
     question_action: QuestionAction,
 ) -> Result<Option<PathBuf>> {
+    // a symlink here would send every write behind it out of the output directory
+    if fs::symlink_metadata(path).is_ok_and(|md| md.file_type().is_symlink()) {
+        // a link cannot be merged into, so only offer rename, overwrite or skip
+        return match user_wants_to_overwrite(path, question_policy, QuestionAction::Compression)? {
+            FileConflictOperation::Cancel => Ok(None),
+            FileConflictOperation::Rename => Ok(Some(find_available_filename_by_renaming(path)?)),
+            FileConflictOperation::Overwrite | FileConflictOperation::Merge => {
+                fs::remove_file(path)?;
+                Ok(Some(path.to_path_buf()))
+            }
+        };
+    }
+
     if path.fs_err_try_exists()? {
         match user_wants_to_overwrite(path, question_policy, question_action)? {
             FileConflictOperation::Cancel => Ok(None),
@@ -50,18 +66,47 @@ pub fn resolve_path_conflict(
     }
 }
 
+thread_local! {
+    // entries not extracted during unpacking on this thread
+    static UNEXTRACTED_ENTRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// clear the not-extracted counter before unpacking an input
+pub fn reset_unextracted_entries() {
+    UNEXTRACTED_ENTRIES.with(|count| count.set(0));
+}
+
+/// record that one entry was not extracted whether skipped or refused as unsafe
+pub fn mark_entry_unextracted() {
+    UNEXTRACTED_ENTRIES.with(|count| count.set(count.get() + 1));
+}
+
+/// entries not extracted since the last reset
+pub fn unextracted_entries() -> u64 {
+    UNEXTRACTED_ENTRIES.with(std::cell::Cell::get)
+}
+
 /// Decide where to extract a file when the path is taken. None means skip it.
 pub fn resolve_extraction_conflict(path: &Path, question_policy: QuestionPolicy) -> Result<Option<PathBuf>> {
-    // Only an existing file clashes. Directories merge and other kinds fail on write.
-    if !path.is_file() {
-        return Ok(Some(path.to_path_buf()));
+    // a directory is merged into, anything else in the way is a conflict
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => return Ok(Some(path.to_path_buf())),
+        Err(_) => return Ok(Some(path.to_path_buf())),
+        Ok(_) => {}
     }
 
-    // These choices fit a single file. They are rename or overwrite or skip.
+    // a single file offers rename, overwrite or skip
     match user_wants_to_overwrite(path, question_policy, QuestionAction::Compression)? {
-        FileConflictOperation::Cancel => Ok(None),
+        FileConflictOperation::Cancel => {
+            mark_entry_unextracted();
+            Ok(None)
+        }
         FileConflictOperation::Rename => Ok(Some(find_available_filename_by_renaming(path)?)),
-        FileConflictOperation::Overwrite | FileConflictOperation::Merge => Ok(Some(path.to_path_buf())),
+        FileConflictOperation::Overwrite | FileConflictOperation::Merge => {
+            // unlink instead of writing through it, the old entry may be a link or a pipe
+            fs::remove_file(path)?;
+            Ok(Some(path.to_path_buf()))
+        }
     }
 }
 
@@ -182,8 +227,9 @@ pub fn validate_dest_inside_root(root: &Path, dest: &Path) -> Result<()> {
     let rel = dest.strip_prefix(root).map_err(|_| {
         FinalError::with_title("refusing to write outside extraction root").detail(format!("dest: {}", PathFmt(dest)))
     })?;
+    let parent_count = rel.components().count().saturating_sub(1);
     let mut probe = root.to_path_buf();
-    for comp in rel.components() {
+    for comp in rel.components().take(parent_count) {
         probe.push(comp);
         match fs::symlink_metadata(&probe) {
             Ok(md) if md.file_type().is_symlink() => {
@@ -199,8 +245,27 @@ pub fn validate_dest_inside_root(root: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// LZMA/XZ dictionary memory cap (256 MiB). Bounds malformed-stream allocations
-pub const LZMA_MEMLIMIT_BYTES: u32 = 256 * 1024 * 1024;
+/// Return `dest` under its canonical parent and fail if that parent is outside `root`.
+pub fn canonical_dest_inside_root(root: &Path, dest: &Path) -> Result<PathBuf> {
+    let file_name = dest.file_name().ok_or_else(|| {
+        FinalError::with_title("refusing to extract entry without a final path component")
+            .detail(format!("dest: {}", PathFmt(dest)))
+    })?;
+    let parent = dest.parent().unwrap_or(root);
+    let canon_parent = canonicalize(parent)?;
+    let canon_root = canonicalize(root)?;
+    if !canon_parent.starts_with(&canon_root) {
+        return Err(
+            FinalError::with_title("refusing to traverse on-disk symlink during extraction")
+                .detail(format!("path: {}", PathFmt(&canon_parent)))
+                .into(),
+        );
+    }
+    Ok(canon_parent.join(file_name))
+}
+
+/// LZMA dictionary memory cap of 256 MiB in KiB as lzma-rust2 expects it
+pub const LZMA_MEMLIMIT_KB: u32 = 256 * 1024;
 
 pub fn max_decompressed_bytes() -> u64 {
     env::var("OUCH_MAX_DECOMPRESSED_BYTES")
@@ -224,8 +289,22 @@ impl<R: Read> LimitedReader<R> {
 }
 
 pub fn copy_limited_decompression<R: Read, W: Write>(reader: R, writer: &mut W) -> io::Result<u64> {
-    let mut limited = LimitedReader::new(reader);
-    io::copy(&mut limited, writer)
+    copy_limited_decompression_shared(reader, writer, &mut max_decompressed_bytes())
+}
+
+/// Copies and subtracts the bytes from a limit that all entries of one archive share
+pub fn copy_limited_decompression_shared<R: Read, W: Write>(
+    reader: R,
+    writer: &mut W,
+    remaining: &mut u64,
+) -> io::Result<u64> {
+    let mut limited = LimitedReader {
+        inner: reader,
+        remaining: *remaining,
+    };
+    let copied = io::copy(&mut limited, writer);
+    *remaining = limited.remaining;
+    copied
 }
 
 impl<R: Read> Read for LimitedReader<R> {
@@ -254,6 +333,24 @@ impl<R: Read> Read for LimitedReader<R> {
     }
 }
 
+/// Reads the umask by setting it to 0 and restoring the old value
+#[cfg(unix)]
+pub fn read_umask() -> u32 {
+    // SAFETY: umask only takes and returns a mode and touches no memory
+    let umask = unsafe {
+        let umask = libc::umask(0);
+        libc::umask(umask);
+        umask
+    };
+    umask as u32
+}
+
+/// Windows has no umask
+#[cfg(not(unix))]
+pub fn read_umask() -> u32 {
+    0
+}
+
 /// Strip setuid/setgid/sticky bits from an archive-supplied mode.
 pub fn sanitize_archive_mode(mode: u32) -> u32 {
     mode & 0o0777
@@ -276,12 +373,123 @@ impl Drop for CwdGuard {
     }
 }
 
-pub fn ensure_parent_dir_exists(file_path: &Path) -> io::Result<()> {
-    if let Some(parent) = file_path.parent()
-        && !parent.fs_err_try_exists()?
-    {
-        fs::create_dir_all(parent)?;
+/// Folders made by one extraction, only these get the mode and time stored in the archive
+pub struct CreatedDirs {
+    root: PathBuf,
+    /// Device and inode of each folder with the mode and time it gets at the end
+    dirs: HashMap<PathBuf, ((u64, u64), Option<u32>, Option<SystemTime>)>,
+}
+
+impl CreatedDirs {
+    pub fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            dirs: HashMap::new(),
+        }
     }
+
+    /// Create missing folders down to `dir` without passing a symlink and keep `mode` and `mtime` if this extraction made `dir`
+    pub fn create(&mut self, dir: &Path, mode: Option<u32>, mtime: Option<SystemTime>) -> Result<()> {
+        let rel = dir.strip_prefix(&self.root).map_err(|_| {
+            FinalError::with_title("refusing to create a directory outside extraction root")
+                .detail(format!("dir: {}", PathFmt(dir)))
+        })?;
+        let mode = mode.map(|mode| sanitize_archive_mode(mode) & !*crate::UMASK);
+        // The owner can fill the folder and other users cannot write to it until the end
+        let start_mode = mode.map(|mode| (mode | 0o700) & 0o775);
+        let mut probe = self.root.clone();
+        for comp in rel.components() {
+            probe.push(comp);
+            match fs::symlink_metadata(&probe) {
+                Ok(md) if md.is_dir() => {}
+                Ok(md) => {
+                    let title = if md.file_type().is_symlink() {
+                        "refusing to traverse on-disk symlink during extraction"
+                    } else {
+                        "refusing to extract into a path that is not a directory"
+                    };
+                    return Err(FinalError::with_title(title)
+                        .detail(format!("path: {}", PathFmt(&probe)))
+                        .into());
+                }
+                Err(_) => {
+                    match start_mode.filter(|_| probe == dir) {
+                        // The folder of the entry starts with its mode like with bsdtar
+                        #[cfg(unix)]
+                        Some(start_mode) => {
+                            use std::os::unix::fs::DirBuilderExt;
+                            std::fs::DirBuilder::new()
+                                .mode(start_mode)
+                                .create(&probe)
+                                .map_err(|err| {
+                                    FinalError::with_title(format!("Could not create {}", PathFmt(&probe)))
+                                        .detail(err.to_string())
+                                })?;
+                        }
+                        _ => fs::create_dir(&probe)?,
+                    }
+                    // Windows folders have no mode and are not tracked
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        let md = fs::symlink_metadata(&probe)?;
+                        self.dirs.insert(probe.clone(), ((md.dev(), md.ino()), None, None));
+                    }
+                }
+            }
+        }
+
+        if let Some((id, kept_mode, kept_mtime)) = self.dirs.get_mut(dir) {
+            if let Some(mode) = mode {
+                // A folder made earlier for other entries gets the start mode now
+                set_dir_mode_and_time(dir, *id, start_mode, None)?;
+                *kept_mode = Some(mode);
+            }
+            *kept_mtime = mtime.or(*kept_mtime);
+        }
+        Ok(())
+    }
+
+    /// Set the kept modes and times deepest first because a read-only folder would block its subfolders
+    pub fn apply(self) -> Result<()> {
+        let mut dirs: Vec<_> = self.dirs.into_iter().collect();
+        dirs.sort_by_key(|(path, _)| Reverse(path.components().count()));
+        for (path, (id, mode, mtime)) in dirs {
+            if mode.is_some() || mtime.is_some() {
+                set_dir_mode_and_time(&path, id, mode, mtime)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Set the mode and time of the folder at `path` if it is still the folder `id`
+#[cfg(unix)]
+fn set_dir_mode_and_time(path: &Path, id: (u64, u64), mode: Option<u32>, mtime: Option<SystemTime>) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use fs_err::os::unix::fs::OpenOptionsExt;
+
+    // Fails on a symlink and skips a folder that was put in place of the created one
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    let md = dir.metadata()?;
+    if (md.dev(), md.ino()) == id {
+        if let Some(mode) = mode {
+            // Keep the setgid bit a new folder inherits from its parent
+            dir.set_permissions(std::fs::Permissions::from_mode(mode | (md.mode() & 0o2000)))?;
+        }
+        if let Some(mtime) = mtime {
+            dir.file().set_modified(mtime)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_dir_mode_and_time(_path: &Path, _id: (u64, u64), _mode: Option<u32>, _mtime: Option<SystemTime>) -> Result<()> {
     Ok(())
 }
 
@@ -339,7 +547,9 @@ pub fn try_infer_format(path: &Path) -> Option<CompressionFormat> {
         buf.starts_with(&[0x4C, 0x5A, 0x49, 0x50])
     }
     fn is_lz4(buf: &[u8]) -> bool {
-        buf.starts_with(&[0x04, 0x22, 0x4D, 0x18])
+        // ref https://github.com/lz4/lz4/blob/dev/doc/lz4_Frame_format.md
+        // Frame magic number 0x184D2204, legacy frame (`lz4 -l`) magic number 0x184C2102
+        buf.starts_with(&[0x04, 0x22, 0x4D, 0x18]) || buf.starts_with(&[0x02, 0x21, 0x4C, 0x18])
     }
     fn is_sz(buf: &[u8]) -> bool {
         buf.starts_with(&[0xFF, 0x06, 0x00, 0x00, 0x73, 0x4E, 0x61, 0x50, 0x70, 0x59])
@@ -364,6 +574,11 @@ pub fn try_infer_format(path: &Path) -> Option<CompressionFormat> {
     }
     fn is_sevenz(buf: &[u8]) -> bool {
         buf.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])
+    }
+
+    // Reading a pipe or fifo here would take data the real read needs
+    if !path.is_file() {
+        return None;
     }
 
     let buf = {
@@ -526,6 +741,22 @@ mod tests {
         std::fs::write(&path, b"\x60\x2A\x4D\x18\x00\x00\x00\x00\x28\xB5\x2F\xFDrest").unwrap();
         assert_eq!(try_infer_format(&path), None);
     }
+  
+    #[test]
+    fn try_infer_format_recognizes_lz4_magic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.lz4");
+        std::fs::write(&path, b"\x04\x22\x4d\x18rest").unwrap();
+        assert_eq!(try_infer_format(&path), Some(CompressionFormat::Lz4));
+    }
+
+    #[test]
+    fn try_infer_format_recognizes_lz4_legacy_magic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.lz4");
+        std::fs::write(&path, b"\x02\x21\x4c\x18rest").unwrap();
+        assert_eq!(try_infer_format(&path), Some(CompressionFormat::Lz4));
+    }
 
     #[test]
     fn try_infer_format_returns_none_on_unknown() {
@@ -538,5 +769,58 @@ mod tests {
     #[test]
     fn try_infer_format_returns_none_on_missing_file() {
         assert_eq!(try_infer_format(Path::new("/nonexistent/path/to/nothing")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn created_dirs_refuse_symlinked_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("sub")).unwrap();
+        let err = CreatedDirs::new(root.path())
+            .create(&root.path().join("sub/inner"), None, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!outside.path().join("inner").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_dest_inside_root_refuses_symlinked_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("sub")).unwrap();
+        assert!(canonical_dest_inside_root(root.path(), &root.path().join("sub/file")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_extraction_conflict_unlinks_symlink_instead_of_following_it() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, "keep").unwrap();
+        let link = root.path().join("file");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+
+        let dest = resolve_extraction_conflict(&link, QuestionPolicy::AlwaysYes).unwrap();
+        assert_eq!(dest.as_deref(), Some(link.as_path()));
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_path_conflict_unlinks_symlinked_dir_and_keeps_its_target() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("old"), "keep").unwrap();
+        let link = root.path().join("out");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+
+        let dest = resolve_path_conflict(&link, QuestionPolicy::AlwaysYes, QuestionAction::Decompression).unwrap();
+        assert_eq!(dest.as_deref(), Some(link.as_path()));
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert_eq!(std::fs::read_to_string(outside.path().join("old")).unwrap(), "keep");
     }
 }
