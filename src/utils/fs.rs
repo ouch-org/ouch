@@ -741,7 +741,7 @@ mod tests {
         std::fs::write(&path, b"\x60\x2A\x4D\x18\x00\x00\x00\x00\x28\xB5\x2F\xFDrest").unwrap();
         assert_eq!(try_infer_format(&path), None);
     }
-  
+
     #[test]
     fn try_infer_format_recognizes_lz4_magic() {
         let dir = tempfile::tempdir().unwrap();
