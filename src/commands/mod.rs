@@ -248,7 +248,12 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                     let file_name = path.file_name().ok_or_else(|| Error::Custom {
                         reason: FinalError::with_title(format!("{} does not have a file name", PathFmt(path))),
                     })?;
-                    files_output_paths.push(file_name.into());
+                    let output_name = if is_path_stdin(path) {
+                        file_name.to_owned()
+                    } else {
+                        extension::output_name_for_format(file_name, &format)
+                    };
+                    files_output_paths.push(output_name.into());
                     files_extensions.push(format.clone());
                 }
             } else {
@@ -311,6 +316,8 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                     }
                 })
                 .collect();
+
+            utils::set_input_files(&files);
 
             // Resolve conflicts and create output dirs before the sandbox applies.
             // claimed targets make duplicate basenames conflict instead of silently merging
@@ -407,9 +414,23 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 .build()
                 .map_err(|e| FinalError::with_title("Failed to initialize thread pool").detail(e.to_string()))?;
 
+            // inputs that share an output folder with an archive run one at a time to let their conflict checks see each other
+            let mut dirs = std::collections::HashSet::new();
+            let shared_dir = prepared
+                .iter()
+                .any(|p| matches!(p, PreparedTarget::Target { dir, .. } if !dirs.insert(dir)));
+            let has_archive = prepared
+                .iter()
+                .any(|p| matches!(p, PreparedTarget::Target { file_name: None, .. }));
+            let min_len = if shared_dir && has_archive { usize::MAX } else { 1 };
+
             pool.install(move || {
-                files.par_iter().zip(files_extensions).zip(prepared).try_for_each(
-                    |((input_path, formats), prepared)| {
+                files
+                    .par_iter()
+                    .zip(files_extensions)
+                    .zip(prepared)
+                    .with_min_len(min_len)
+                    .try_for_each(|((input_path, formats), prepared)| {
                         decompress_file(DecompressOptions {
                             input_file_path: input_path,
                             formats,
@@ -431,8 +452,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                             },
                             other => other,
                         })
-                    },
-                )
+                    })
             })
         }
         Subcommand::List {

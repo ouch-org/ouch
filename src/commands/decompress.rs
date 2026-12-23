@@ -18,7 +18,8 @@ use crate::{
     info, info_accessible,
     non_archive::lz4::MultiFrameLz4Decoder,
     utils::{
-        BytesFmt, LZMA_MEMLIMIT_KB, LimitedReader, MultiVolumeReader, PathFmt, copy_limited_decompression, file_size,
+        BytesFmt, LZMA_MEMLIMIT_KB, LimitedReader, MultiVolumeReader, PathFmt, ask_extraction_conflict,
+        copy_limited_decompression, file_size,
         io::{ReadSeek, lock_and_flush_output_stdio},
         is_path_stdin, resolve_path_conflict, set_permission_mode, split_7z_volumes, user_wants_to_continue,
     },
@@ -47,7 +48,12 @@ pub struct DecompressOptions<'a> {
 /// Per-input decision made before the sandbox is applied.
 /// file_name is the single output file for non-archives and None for archives.
 pub enum PreparedTarget {
-    Target { dir: PathBuf, file_name: Option<OsString> },
+    /// `replace` is set when an existing single file must be removed before writing
+    Target {
+        dir: PathBuf,
+        file_name: Option<OsString>,
+        replace: bool,
+    },
     Cancelled,
 }
 
@@ -65,29 +71,9 @@ pub fn prepare_decompress_target(
     let (first_extension, _) = split_first_compression_format(formats);
     let is_archive = matches!(first_extension, Tar | Zip | Rar | SevenZip);
 
-    // For a single file in an explicit directory, resolve the conflict on the file, not the directory
+    // a single file in --dir or --here conflicts only on its own name
     if !is_archive && (output_dir_was_explicit || here) {
-        let name = output_file_path.file_name().unwrap_or_default().to_os_string();
-        let file_target = output_dir.join(&name);
-        let claimed = claimed_targets.contains(&file_target);
-        // symlink_metadata makes a symlink in the way a conflict, not a path to write through
-        let resolved = if !claimed && fs::symlink_metadata(&file_target).is_err() {
-            file_target
-        } else if let Some(p) = resolve_path_conflict(&file_target, question_policy, QuestionAction::Decompression)? {
-            p
-        } else {
-            return Ok(PreparedTarget::Cancelled);
-        };
-        claimed_targets.insert(resolved.clone());
-        let file_name = resolved.file_name().unwrap_or_default().to_os_string();
-        let dir = resolved
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| output_dir.to_path_buf());
-        return Ok(PreparedTarget::Target {
-            dir,
-            file_name: Some(file_name),
-        });
+        return single_file_target(output_dir, output_file_path, question_policy, claimed_targets);
     }
 
     // --dir and --here unpack into output_dir as is
@@ -120,10 +106,45 @@ pub fn prepare_decompress_target(
     }
     claimed_targets.insert(resolved.clone());
 
-    let file_name = (!is_archive).then(|| output_file_path.file_name().unwrap_or_default().to_os_string());
+    if is_archive {
+        return Ok(PreparedTarget::Target {
+            dir: resolved,
+            file_name: None,
+            replace: false,
+        });
+    }
+    single_file_target(&resolved, output_file_path, question_policy, claimed_targets)
+}
+
+/// A single file is never merged, an existing one is renamed, replaced or skipped.
+fn single_file_target(
+    dir: &Path,
+    output_file_path: &Path,
+    question_policy: QuestionPolicy,
+    claimed_targets: &mut HashSet<PathBuf>,
+) -> Result<PreparedTarget> {
+    let path = dir.join(output_file_path.file_name().unwrap_or_default());
+    // a folder with this name is kept and the file can only be renamed or skipped
+    let target = if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+        resolve_path_conflict(&path, question_policy, QuestionAction::Decompression)?.map(|path| (path, false))
+    } else {
+        ask_extraction_conflict(&path, question_policy)?
+    };
+    let Some((path, replace)) = target else {
+        return Ok(PreparedTarget::Cancelled);
+    };
+    if !claimed_targets.insert(path.clone()) {
+        warning!(
+            "Skipped {} because another input decompresses to the same file",
+            PathFmt(&path)
+        );
+        crate::utils::mark_entry_failed();
+        return Ok(PreparedTarget::Cancelled);
+    }
     Ok(PreparedTarget::Target {
-        dir: resolved,
-        file_name,
+        dir: dir.to_path_buf(),
+        file_name: path.file_name().map(ToOwned::to_owned),
+        replace,
     })
 }
 
@@ -186,7 +207,12 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
     };
 
     // Return early on a cancelled target
-    let PreparedTarget::Target { dir, file_name } = options.prepared else {
+    let PreparedTarget::Target {
+        dir,
+        file_name,
+        replace,
+    } = options.prepared
+    else {
         return Ok(());
     };
 
@@ -206,6 +232,14 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
             };
 
             let final_output_path = dir.join(file_name);
+            // The old file is removed only now because a run that stops before this input must keep it
+            if replace
+                && let Err(err) = fs::remove_file(&final_output_path)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                return Err(err.into());
+            }
+            // create_new fails instead of writing through a link or over a file another input wrote
             #[cfg(unix)]
             let mut writer = {
                 use std::os::unix::fs::PermissionsExt;
@@ -216,12 +250,6 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
                     true => None,
                     false => Some(fs::metadata(options.input_file_path)?.permissions().mode() & 0o777),
                 };
-                // An old output is replaced because it can be read-only
-                if let Err(err) = fs::remove_file(&final_output_path)
-                    && err.kind() != io::ErrorKind::NotFound
-                {
-                    return Err(err.into());
-                }
                 let file = fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -234,7 +262,10 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
                 file
             };
             #[cfg(not(unix))]
-            let mut writer = fs::File::create(&final_output_path)?;
+            let mut writer = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&final_output_path)?;
             io::copy(&mut reader, &mut writer)?;
             ControlFlow::Continue(DecompressionSummary::NonArchive {
                 output_path: final_output_path,
@@ -242,8 +273,17 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
         }
         Tar => unpack_archive(
             |output_dir| {
-                let reader = LimitedReader::new(create_decoder_up_to_first_extension()?);
-                crate::archive::tar::unpack_archive(reader, output_dir, options.question_policy)
+                let mut reader = LimitedReader::new(create_decoder_up_to_first_extension()?);
+                let files_unpacked =
+                    crate::archive::tar::unpack_archive(&mut reader, output_dir, options.question_policy)?;
+                // These formats check their data at the end of the stream which comes after the end of the tar
+                if extensions
+                    .iter()
+                    .any(|format| matches!(format, Gzip | Bzip | Lz4 | Xz | Lzip | Zstd))
+                {
+                    io::copy(&mut reader, &mut io::sink())?;
+                }
+                Ok(files_unpacked)
             },
             dir,
         )?,

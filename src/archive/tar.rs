@@ -45,6 +45,19 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
             continue;
         }
 
+        // the tar crate would write the sparse map of a PAX sparse file as its content
+        let pax_sparse = entry.pax_extensions()?.is_some_and(|mut extensions| {
+            extensions.any(|e| e.is_ok_and(|e| e.key_bytes().starts_with(b"GNU.sparse.")))
+        });
+        if pax_sparse {
+            warning!(
+                "Skipped {} because PAX sparse files are not supported",
+                PathFmt(&entry.path()?)
+            );
+            crate::utils::mark_entry_failed();
+            continue;
+        }
+
         // Set when the user renamed a file so the log can show the real path.
         let mut written = None;
 
@@ -123,12 +136,12 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
                 let mtime = header.mtime().ok().and_then(unix_time);
                 dirs.create(&output_folder.join(safe_relpath), Some(header.mode()?), mtime)?;
             }
-            // Devices and fifos are not extracted so they exist only in the archive
-            tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo => {
+            tar::EntryType::XGlobalHeader => continue,
+            // Devices, fifos and other types are not extracted and exist only in the archive
+            _ => {
                 crate::utils::mark_entry_unextracted();
                 continue;
             }
-            _ => continue,
         }
 
         let unpacked_path = match written {

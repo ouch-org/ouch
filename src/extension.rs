@@ -1,6 +1,7 @@
 //! Our representation of all the supported compression formats.
 
 use std::{
+    ffi::{OsStr, OsString},
     fmt,
     path::{Path, PathBuf},
 };
@@ -10,7 +11,7 @@ use bstr::ByteSlice;
 
 use crate::{
     error::{Error, FinalError, Result},
-    utils::PathFmt,
+    utils::{PathFmt, append_ascii_suffix_to_os_str},
     warning,
 };
 
@@ -190,6 +191,22 @@ fn split_extension_at_end(name: &[u8]) -> Option<(&[u8], Extension)> {
     }
     let ext = slice_to_extension(ext)?;
     Some((new_name, ext))
+}
+
+/// Output name for `--format`, always different from the input name to never collide with the input.
+pub fn output_name_for_format(file_name: &OsStr, format: &[Extension]) -> OsString {
+    let mut name = file_name;
+    for _ in flatten_compression_formats(format) {
+        let stem = <[u8]>::from_os_str(name).and_then(split_extension_at_end);
+        let Some(Ok(stem)) = stem.map(|(stem, _)| stem.to_os_str()) else {
+            break;
+        };
+        name = stem;
+    }
+    if name == file_name {
+        return append_ascii_suffix_to_os_str(name, "-output");
+    }
+    name.to_owned()
 }
 
 pub fn parse_format_flag(text: &str) -> Result<Vec<Extension>> {
