@@ -1256,6 +1256,44 @@ fn list_depth_limits_shown_entries() {
     }
 }
 
+#[test]
+fn list_depth_ignores_leading_current_dir() {
+    let (_tempdir, root_path) = testdir().unwrap();
+    let archive = root_path.join("dot.tar");
+    let mut builder = tar::Builder::new(fs::File::create(&archive).unwrap());
+    for (name, data) in [
+        ("./", ""),
+        ("./top.txt", "contents"),
+        ("./sub/", ""),
+        ("./sub/deep.txt", "contents"),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name.as_bytes());
+        let entry_type = if name.ends_with('/') {
+            tar::EntryType::Directory
+        } else {
+            tar::EntryType::Regular
+        };
+        header.set_entry_type(entry_type);
+        header.set_size(data.len() as u64);
+        header.set_cksum();
+        builder.append(&header, data.as_bytes()).unwrap();
+    }
+    builder.finish().unwrap();
+
+    for extra in [&[][..], &["--tree"]] {
+        let limited = crate::utils::cargo_bin()
+            .args(["list", archive.to_str().unwrap(), "--depth", "1", "--yes"])
+            .args(extra)
+            .assert()
+            .success();
+        let stdout = limited.get_output().stdout.clone();
+        assert!(stdout.find(b"top.txt").is_some(), "{extra:?}");
+        assert!(stdout.find(b"sub").is_some(), "{extra:?}");
+        assert!(stdout.find(b"deep.txt").is_none(), "{extra:?}");
+    }
+}
+
 // TODO: for supporting windows hard link easier
 // we should wait for this issue
 // https://github.com/rust-lang/rust/issues/63010
