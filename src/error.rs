@@ -267,9 +267,7 @@ impl From<unrar::error::UnrarError> for Error {
 impl From<sevenz_rust2::Error> for Error {
     fn from(err: sevenz_rust2::Error) -> Self {
         // sevenz_rust2 formats its errors with Debug, so map the inner io error instead
-        if let sevenz_rust2::Error::Io(io_err, _) = &err
-            && io_err.kind() == io::ErrorKind::PermissionDenied
-        {
+        if let sevenz_rust2::Error::Io(io_err, _) = &err {
             return Self::from(io::Error::new(io_err.kind(), io_err.to_string()));
         }
 

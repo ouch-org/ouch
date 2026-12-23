@@ -1,7 +1,7 @@
 //! SevenZip archive format compress function
 
 use std::{
-    io::{BufWriter, Read, Seek, Write},
+    io::{BufWriter, ErrorKind, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
@@ -17,8 +17,8 @@ use crate::{
     list::{FileInArchive, ListFileType},
     utils::{
         BytesFmt, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, cd_into_same_dir_as,
-        copy_limited_decompression, create_dir_inside_root, is_same_file_as_output, resolve_extraction_conflict,
-        validate_dest_inside_root, validate_entry_path,
+        copy_limited_decompression_shared, create_dir_inside_root, is_same_file_as_output, max_decompressed_bytes,
+        resolve_extraction_conflict, validate_dest_inside_root, validate_entry_path,
     },
     warning,
 };
@@ -35,6 +35,8 @@ where
     let mut files_unpacked = 0;
     // The closure cannot return an ouch error so it is carried out here.
     let mut conflict_error = None;
+    // The limit counts the output of all entries together
+    let mut remaining = max_decompressed_bytes();
 
     let entry_extract_fn =
         |entry: &ArchiveEntry, reader: &mut dyn Read, _path: &PathBuf| -> Result<bool, sevenz_rust2::Error> {
@@ -89,7 +91,7 @@ where
 
                 let file = fs::OpenOptions::new().write(true).create_new(true).open(&dest)?;
                 let mut writer = BufWriter::new(file);
-                copy_limited_decompression(reader, &mut writer)?;
+                copy_limited_decompression_shared(reader, &mut writer, &mut remaining)?;
 
                 use filetime_creation as ft;
                 // Surface mtime-set failures as warnings so users know timestamps weren't preserved
@@ -107,16 +109,19 @@ where
             Ok(true) // Always proceed
         };
 
+    // The cap limits header and dictionary memory and keeps LZMA2 on one thread that does not buffer whole work units
+    let limits = sevenz_rust2::ExtractLimits::new().max_memory_kb(4 * 1024 * 1024);
     let result = match password {
-        Some(password) => sevenz_rust2::decompress_with_extract_fn_and_password(
+        Some(password) => sevenz_rust2::decompress_with_extract_fn_password_and_limits(
             reader,
             output_path,
             sevenz_rust2::Password::from(password.to_str().map_err(|err| Error::InvalidPassword {
                 reason: err.to_string(),
             })?),
+            limits,
             entry_extract_fn,
         ),
-        None => sevenz_rust2::decompress_with_extract_fn(reader, output_path, entry_extract_fn),
+        None => sevenz_rust2::decompress_with_extract_fn_and_limits(reader, output_path, limits, entry_extract_fn),
     };
 
     // Report the prompt failure instead of the library error it caused.
@@ -129,14 +134,21 @@ where
 }
 
 /// List contents of `archive_path`, returning a vector of archive entries
-pub fn list_archive<R>(reader: R, password: Option<&[u8]>) -> Result<impl Iterator<Item = Result<FileInArchive>>>
+pub fn list_archive<R>(mut reader: R, password: Option<&[u8]>) -> Result<impl Iterator<Item = Result<FileInArchive>>>
 where
     R: Read + Seek,
 {
-    let mut files = Vec::new();
+    let password = match password {
+        Some(password) => sevenz_rust2::Password::from(password.to_str().map_err(|err| Error::InvalidPassword {
+            reason: err.to_string(),
+        })?),
+        None => sevenz_rust2::Password::empty(),
+    };
+    // The headers hold every entry so nothing is decompressed or written
+    let archive = sevenz_rust2::Archive::read(&mut reader, &password)?;
 
-    let entry_extract_fn = |entry: &ArchiveEntry, _: &mut dyn Read, _: &PathBuf| {
-        files.push(Ok(FileInArchive {
+    let files = archive.files.into_iter().map(|entry| {
+        Ok(FileInArchive {
             path: entry.name().into(),
             file_type: if entry.is_directory() {
                 ListFileType::Directory
@@ -144,31 +156,9 @@ where
                 ListFileType::File
             },
             size: Some(entry.size()),
-        }));
-        Ok(true)
-    };
-
-    match password {
-        Some(password) => {
-            let password = match password.to_str() {
-                Ok(p) => p,
-                Err(err) => {
-                    return Err(Error::InvalidPassword {
-                        reason: err.to_string(),
-                    });
-                }
-            };
-            sevenz_rust2::decompress_with_extract_fn_and_password(
-                reader,
-                ".",
-                sevenz_rust2::Password::from(password),
-                entry_extract_fn,
-            )?;
-        }
-        None => sevenz_rust2::decompress_with_extract_fn(reader, ".", entry_extract_fn)?,
-    }
-
-    Ok(files.into_iter())
+        })
+    });
+    Ok(files.collect::<Vec<_>>().into_iter())
 }
 
 pub fn build_archive<W>(
@@ -177,6 +167,7 @@ pub fn build_archive<W>(
     writer: W,
     file_visibility_policy: FileVisibilityPolicy,
     password: Option<&[u8]>,
+    sandbox_active: bool,
 ) -> Result<W>
 where
     W: Write + Seek,
@@ -217,7 +208,14 @@ where
             info!("Compressing {}", PathFmt(path));
 
             // use metadata instead of symlink_metadata, 7z doesn't support symlinks
-            let metadata = path.metadata()?;
+            let metadata = match path.metadata() {
+                Ok(metadata) => metadata,
+                Err(err) if path.is_symlink() => {
+                    warning!("skipping broken symlink {}: {err}", PathFmt(path));
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
 
             let entry_name = path.to_str().ok_or_else(|| {
                 FinalError::with_title("7z requires that all entry names are valid UTF-8")
@@ -228,7 +226,18 @@ where
             let entry_data = if metadata.is_dir() {
                 None
             } else {
-                Some(fs::File::open(path)?)
+                match fs::File::open(path) {
+                    Ok(file) => Some(file),
+                    // The sandbox only allows reading the input and refuses link targets outside it
+                    Err(err) if sandbox_active && err.kind() == ErrorKind::PermissionDenied && path.is_symlink() => {
+                        warning!(
+                            "skipping symlink {}: its target cannot be read inside the sandbox, use --follow-symlinks to read it without the sandbox",
+                            PathFmt(path)
+                        );
+                        continue;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             };
 
             writer.push_archive_entry::<fs::File>(entry, entry_data)?;

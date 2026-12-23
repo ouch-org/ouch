@@ -18,8 +18,7 @@ use crate::{
     info, info_accessible,
     non_archive::lz4::MultiFrameLz4Decoder,
     utils::{
-        BytesFmt, LZMA_MEMLIMIT_BYTES, LimitedReader, MultiVolumeReader, PathFmt, copy_limited_decompression,
-        file_size,
+        BytesFmt, LZMA_MEMLIMIT_KB, LimitedReader, MultiVolumeReader, PathFmt, copy_limited_decompression, file_size,
         io::{ReadSeek, lock_and_flush_output_stdio},
         is_path_stdin, resolve_path_conflict, split_7z_volumes, user_wants_to_continue,
     },
@@ -101,8 +100,8 @@ pub fn prepare_decompress_target(
         output_file_path.with_extension("")
     };
     let is_cwd = target == *INITIAL_CURRENT_DIR;
-    // merging several inputs into the CWD is intentional so the claimed check skips it
-    let claimed_by_earlier_input = !is_cwd && claimed_targets.contains(&target);
+    // The claimed check skips the CWD and the --dir directory because several inputs merge there on purpose
+    let claimed_by_earlier_input = !is_cwd && !output_dir_was_explicit && claimed_targets.contains(&target);
     let existing = fs::symlink_metadata(&target).ok();
     // a symlink is never a valid target, writing into it would leave the output directory
     let is_empty_dir = existing.as_ref().is_some_and(|md| md.is_dir()) && target.read_dir()?.next().is_none();
@@ -158,11 +157,7 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
                 Box::new(bzip3::read::Bz3Decoder::new(decoder)?)
             }
             Lz4 => Box::new(MultiFrameLz4Decoder::new(decoder)),
-            Lzma => Box::new(lzma_rust2::LzmaReader::new_mem_limit(
-                decoder,
-                LZMA_MEMLIMIT_BYTES,
-                None,
-            )?),
+            Lzma => Box::new(lzma_rust2::LzmaReader::new_mem_limit(decoder, LZMA_MEMLIMIT_KB, None)?),
             Xz => Box::new(lzma_rust2::XzReader::new(decoder, true)),
             Lzip => Box::new(lzma_rust2::LzipReader::new(decoder)),
             Snappy => Box::new(snap::read::FrameDecoder::new(decoder)),
@@ -256,6 +251,8 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
                 // Make thread own locks to keep output messages adjacent
                 let locks = lock_and_flush_output_stdio();
                 memory_warning_fn();
+                // The question flushes the logger itself which waits forever while this thread holds the locks
+                drop(locks);
                 if !user_wants_to_continue(
                     options.input_file_path,
                     options.question_policy,
@@ -263,7 +260,6 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
                 )? {
                     return Ok(());
                 }
-                drop(locks);
 
                 let mut vec = vec![];
                 // Bomb cap: abort if the in-memory decompressed image exceeds the limit

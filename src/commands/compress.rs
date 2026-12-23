@@ -2,6 +2,7 @@ use std::{
     io::{self, BufWriter, Cursor, Seek, Write},
     num::NonZeroU64,
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
 };
 
 use fs_err as fs;
@@ -41,9 +42,37 @@ pub fn compress_files(
     file_visibility_policy: FileVisibilityPolicy,
     level: Option<i16>,
     password: Option<&[u8]>,
+    sandbox_active: bool,
 ) -> Result<bool> {
     // If the input files contain a directory, then the total size will be underestimated
-    let file_writer = BufWriter::with_capacity(BUFFER_CAPACITY, output_file);
+    let write_error = Arc::new(OnceLock::new());
+    let output_file = ErrorLatch {
+        file: output_file,
+        error: write_error.clone(),
+    };
+    let mut file_writer = BufWriter::with_capacity(BUFFER_CAPACITY, output_file);
+
+    let (first_format, formats) = split_first_compression_format(&extensions);
+
+    // zip and 7z seek in their output and write straight to it only when it is a regular file
+    let output_is_file = file_writer.get_ref().file.metadata()?.is_file();
+    if formats.is_empty() && matches!(first_format, Zip | SevenZip) && output_is_file {
+        if first_format == Zip {
+            let policy = file_visibility_policy;
+            archive::zip::build_archive(&files, output_path, &mut file_writer, policy, follow_symlinks, password)?;
+        } else {
+            archive::sevenz::build_archive(
+                &files,
+                output_path,
+                &mut file_writer,
+                file_visibility_policy,
+                password,
+                sandbox_active,
+            )?;
+        }
+        file_writer.flush()?;
+        return Ok(true);
+    }
 
     let mut writer: Box<dyn Send + Write> = Box::new(file_writer);
 
@@ -133,8 +162,6 @@ pub fn compress_files(
         Ok(encoder)
     };
 
-    let (first_format, formats) = split_first_compression_format(&extensions);
-
     for format in formats.iter().rev() {
         writer = chain_writer_encoder(format, writer)?;
     }
@@ -199,11 +226,52 @@ pub fn compress_files(
             }
 
             let mut vec_buffer = Cursor::new(vec![]);
-            archive::sevenz::build_archive(&files, output_path, &mut vec_buffer, file_visibility_policy, password)?;
+            archive::sevenz::build_archive(
+                &files,
+                output_path,
+                &mut vec_buffer,
+                file_visibility_policy,
+                password,
+                sandbox_active,
+            )?;
             vec_buffer.rewind()?;
             io::copy(&mut vec_buffer, &mut writer)?;
         }
     }
 
+    // Encoders write their last data in drop where errors are lost
+    drop(writer);
+    if let Some(err) = write_error.get() {
+        return Err(io::Error::new(err.kind(), err.to_string()).into());
+    }
+
     Ok(true)
+}
+
+/// Keeps the first error of the output file because encoders that finish in drop ignore it
+struct ErrorLatch {
+    file: fs::File,
+    error: Arc<OnceLock<io::Error>>,
+}
+
+impl Write for ErrorLatch {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write(buf).inspect_err(|err| self.keep(err))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush().inspect_err(|err| self.keep(err))
+    }
+}
+
+impl Seek for ErrorLatch {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos).inspect_err(|err| self.keep(err))
+    }
+}
+
+impl ErrorLatch {
+    fn keep(&self, err: &io::Error) {
+        let _ = self.error.set(io::Error::new(err.kind(), err.to_string()));
+    }
 }

@@ -12,7 +12,7 @@ use crate::{
     list::{self, FileInArchive, ListOptions},
     non_archive::lz4::MultiFrameLz4Decoder,
     utils::{
-        LZMA_MEMLIMIT_BYTES, LimitedReader, MultiVolumeReader, copy_limited_decompression,
+        LZMA_MEMLIMIT_KB, LimitedReader, MultiVolumeReader, copy_limited_decompression,
         io::lock_and_flush_output_stdio, split_7z_volumes, user_wants_to_continue,
     },
 };
@@ -62,11 +62,7 @@ pub fn list_archive_contents(
                     Box::new(bzip3::read::Bz3Decoder::new(decoder)?)
                 }
                 Lz4 => Box::new(MultiFrameLz4Decoder::new(decoder)),
-                Lzma => Box::new(lzma_rust2::LzmaReader::new_mem_limit(
-                    decoder,
-                    LZMA_MEMLIMIT_BYTES,
-                    None,
-                )?),
+                Lzma => Box::new(lzma_rust2::LzmaReader::new_mem_limit(decoder, LZMA_MEMLIMIT_KB, None)?),
                 Xz => Box::new(lzma_rust2::XzReader::new(decoder, true)),
                 Lzip => Box::new(lzma_rust2::LzipReader::new(decoder)),
                 Snappy => Box::new(snap::read::FrameDecoder::new(decoder)),

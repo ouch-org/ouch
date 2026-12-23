@@ -32,6 +32,7 @@ pub fn unpack_archive(
     let staging = tempfile::Builder::new()
         .prefix(".ouch-tmp-")
         .tempdir_in(output_folder)?;
+    // OUCH_MAX_DECOMPRESSED_BYTES does not limit RAR entries because UnRAR writes them itself
     extract_all(archive_path, staging.path(), password)?;
     move_into_place(staging.path(), staging.path(), output_folder, question_policy)
 }

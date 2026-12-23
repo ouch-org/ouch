@@ -272,7 +272,7 @@ where
             match file_type {
                 FileType::Regular => {
                     let mut file = fs::File::open(&path)?;
-                    builder.append_file(&path, file.file_mut()).map_err(|err| {
+                    append_regular_file(&mut builder, &path, file.file_mut()).map_err(|err| {
                         FinalError::with_title("Could not create archive")
                             .detail("Unexpected error while trying to read file")
                             .detail(format!("Error: {err}"))
@@ -285,8 +285,7 @@ where
                     let target_path = path.read_link()?;
 
                     let mut header = tar::Header::new_gnu();
-                    header.set_entry_type(tar::EntryType::Symlink);
-                    header.set_size(0);
+                    header.set_metadata_in_mode(&metadata, tar::HeaderMode::Complete);
 
                     builder.append_link(&mut header, &path, &target_path).map_err(|err| {
                         FinalError::with_title("Could not create archive")
@@ -299,4 +298,39 @@ where
     }
 
     Ok(builder.into_inner()?)
+}
+
+/// Append a file with exactly the size written in its header.
+fn append_regular_file<W: Write>(
+    builder: &mut tar::Builder<W>,
+    path: &Path,
+    file: &mut std::fs::File,
+) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    let size = metadata.len();
+    // The tar crate keeps the holes of sparse files
+    if has_holes(file, size)? {
+        return builder.append_file(path, file);
+    }
+    let mut header = tar::Header::new_gnu();
+    header.set_metadata_in_mode(&metadata, tar::HeaderMode::Complete);
+    // A file that shrinks while read gets zero padding and a file that grows is cut as bsdtar does
+    let data = file.take(size).chain(io::repeat(0)).take(size);
+    builder.append_data(&mut header, path, data)
+}
+
+// The tar crate looks for holes only on these systems
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+fn has_holes(file: &mut std::fs::File, size: u64) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: lseek only moves the offset of this open descriptor
+    let hole = unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_HOLE) };
+    file.rewind()?;
+    Ok(u64::try_from(hole).is_ok_and(|hole| hole < size))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+fn has_holes(_file: &mut std::fs::File, _size: u64) -> io::Result<bool> {
+    Ok(false)
 }

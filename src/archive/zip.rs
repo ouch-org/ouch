@@ -23,9 +23,9 @@ use crate::{
     list::{FileInArchive, ListFileType},
     utils::{
         BytesFmt, FileType, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, canonicalize,
-        cd_into_same_dir_as, copy_limited_decompression, create_dir_inside_root, create_symlink,
-        get_invalid_utf8_paths, is_same_file_as_output, pretty_format_list_of_paths, read_file_type,
-        resolve_extraction_conflict, validate_dest_inside_root, validate_symlink_target,
+        cd_into_same_dir_as, copy_limited_decompression_shared, create_dir_inside_root, create_symlink,
+        get_invalid_utf8_paths, is_same_file_as_output, max_decompressed_bytes, pretty_format_list_of_paths,
+        read_file_type, resolve_extraction_conflict, validate_dest_inside_root, validate_symlink_target,
     },
     warning,
 };
@@ -43,6 +43,8 @@ where
 {
     let mut files_unpacked = 0;
     let mut archive = ZipArchive::new(reader)?;
+    // The limit counts the output of all entries together
+    let mut remaining = max_decompressed_bytes();
 
     for idx in 0..archive.len() {
         let mut file = match password {
@@ -74,8 +76,7 @@ where
 
                 if is_symlink {
                     // Symlink targets are arbitrary bytes on Unix, not guaranteed UTF-8; read as bytes.
-                    let mut target_bytes = Vec::new();
-                    file.read_to_end(&mut target_bytes)?;
+                    let target_bytes = read_symlink_target(&mut file)?;
                     let target = symlink_target_from_bytes(&target_bytes);
 
                     validate_symlink_target(&relpath, &target)?;
@@ -102,8 +103,7 @@ where
 
                 if is_symlink {
                     // Symlink targets are arbitrary bytes on Unix, not guaranteed UTF-8; read as bytes.
-                    let mut target_bytes = Vec::new();
-                    file.read_to_end(&mut target_bytes)?;
+                    let target_bytes = read_symlink_target(&mut file)?;
                     let target = symlink_target_from_bytes(&target_bytes);
 
                     validate_symlink_target(&relpath, &target)?;
@@ -124,7 +124,7 @@ where
                     #[cfg(not(unix))]
                     let mut output_file = fs::OpenOptions::new().write(true).create_new(true).open(file_path)?;
                     {
-                        copy_limited_decompression(&mut file, &mut output_file)?;
+                        copy_limited_decompression_shared(&mut file, &mut output_file, &mut remaining)?;
                     }
                     set_last_modified_time(&file, &output_file)?;
                     #[cfg(unix)]
@@ -174,12 +174,8 @@ where
         } else if let Some(target) = file
             .unix_mode()
             .filter(|mode| mode & 0o170000 == 0o120000)
-            .and_then(|_| {
-                let mut s = Vec::new();
-                file.read_to_end(&mut s)
-                    .ok()
-                    .map(|_| PathBuf::from(String::from_utf8_lossy(&s).into_owned()))
-            })
+            .and_then(|_| read_symlink_target(&mut file).ok())
+            .map(|s| PathBuf::from(String::from_utf8_lossy(&s).into_owned()))
         {
             ListFileType::Symlink { target }
         } else {
@@ -417,6 +413,17 @@ fn zip_non_utf8_error<'a>(path: &'a Path) -> impl Fn() -> FinalError + 'a {
         FinalError::with_title("Zip requires that all paths are valid UTF-8")
             .detail(format!("File {} has a non-UTF-8 path", PathFmt(path)))
     }
+}
+
+/// Read a symlink target, longer targets cannot exist and would only fill memory
+fn read_symlink_target(file: &mut impl Read) -> io::Result<Vec<u8>> {
+    const MAX_TARGET_LEN: u64 = 4096;
+    let mut target = Vec::new();
+    file.take(MAX_TARGET_LEN + 1).read_to_end(&mut target)?;
+    if target.len() as u64 > MAX_TARGET_LEN {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "symlink target is too long"));
+    }
+    Ok(target)
 }
 
 #[cfg(test)]
