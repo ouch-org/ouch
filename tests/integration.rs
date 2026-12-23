@@ -2110,6 +2110,158 @@ fn rar_modes_are_applied_minus_the_umask() {
     assert_eq!(mode, crate::utils::umasked(0o777, test_dir));
 }
 
+/// Folders made by the extraction get their stored modes and existing folders keep theirs
+#[cfg(unix)]
+#[test]
+fn folder_modes_are_applied_to_new_folders_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tempdir, test_dir) = testdir().unwrap();
+    let archive = test_dir.join("top.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+    let options = |mode| zip::write::SimpleFileOptions::default().unix_permissions(mode);
+    zip.add_directory("top/", options(0o700)).unwrap();
+    // A read-only folder must still be filled
+    zip.add_directory("top/ro/", options(0o555)).unwrap();
+    zip.start_file("top/ro/file", options(0o600)).unwrap();
+    zip.finish().unwrap();
+
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+
+    // The folder made for the archive replaces top/top and takes its mode
+    crate::utils::cargo_bin()
+        .current_dir(test_dir)
+        .arg("d")
+        .arg(&archive)
+        .assert()
+        .success();
+    let top = test_dir.join("top");
+    assert_eq!(mode(&top), crate::utils::umasked(0o700, test_dir));
+    assert_eq!(mode(&top.join("ro")), crate::utils::umasked(0o555, test_dir));
+    assert_eq!(mode(&top.join("ro/file")), crate::utils::umasked(0o600, test_dir));
+
+    let out = test_dir.join("out");
+    fs::create_dir_all(out.join("top")).unwrap();
+    fs::set_permissions(out.join("top"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::utils::cargo_bin()
+        .current_dir(&out)
+        .arg("d")
+        .arg(&archive)
+        .arg("--here")
+        .assert()
+        .success();
+    assert_eq!(mode(&out.join("top")), 0o755);
+    assert_eq!(mode(&out.join("top/ro")), crate::utils::umasked(0o555, test_dir));
+
+    // Let the test folder be removed
+    for ro in [top.join("ro"), out.join("top/ro")] {
+        fs::set_permissions(ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// 7z folders and files get the modes 7-Zip stores in their attributes
+#[cfg(unix)]
+#[test]
+fn sevenz_modes_are_applied() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+
+    let (_tempdir, test_dir) = testdir().unwrap();
+    let archive = test_dir.join("private.7z");
+    // 7-Zip keeps the Unix mode in the high bits and marks it with 0x8000
+    let with_mode = |mut entry: ArchiveEntry, mode: u32| {
+        entry.has_windows_attributes = true;
+        entry.windows_attributes = 0x8000 | (mode << 16);
+        entry
+    };
+    let mut writer = ArchiveWriter::create(&archive).unwrap();
+    let dir = with_mode(ArchiveEntry::new_directory("private"), 0o040700);
+    writer.push_archive_entry::<&[u8]>(dir, None).unwrap();
+    let file = with_mode(ArchiveEntry::new_file("private/file"), 0o100600);
+    writer.push_archive_entry(file, Some(&b"data"[..])).unwrap();
+    writer.finish().unwrap();
+
+    let out = test_dir.join("out");
+    crate::utils::cargo_bin()
+        .arg("d")
+        .arg(&archive)
+        .arg("-d")
+        .arg(&out)
+        .assert()
+        .success();
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode(&out.join("private")), crate::utils::umasked(0o700, test_dir));
+    assert_eq!(mode(&out.join("private/file")), crate::utils::umasked(0o600, test_dir));
+}
+
+/// A zip archive made by ouch stores the mode of each folder
+#[cfg(unix)]
+#[test]
+fn zip_stores_folder_modes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tempdir, test_dir) = testdir().unwrap();
+    let folder = test_dir.join("private");
+    fs::create_dir(&folder).unwrap();
+    fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let archive = test_dir.join("private.zip");
+    crate::utils::cargo_bin()
+        .current_dir(test_dir)
+        .arg("c")
+        .arg("private")
+        .arg(&archive)
+        .assert()
+        .success();
+
+    let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+    let mode = zip.by_name("private/").unwrap().unix_mode().unwrap() & 0o7777;
+    assert_eq!(mode, 0o700);
+}
+
+/// A single compressed or decompressed file keeps the exact mode of its input
+#[cfg(unix)]
+#[test]
+fn single_file_keeps_the_input_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tempdir, test_dir) = testdir().unwrap();
+    let input = test_dir.join("shared");
+    fs::write(&input, "data").unwrap();
+    // Group write is kept even when the umask would remove it
+    fs::set_permissions(&input, std::fs::Permissions::from_mode(0o464)).unwrap();
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+
+    let compressed = test_dir.join("shared.gz");
+    crate::utils::cargo_bin()
+        .arg("c")
+        .arg(&input)
+        .arg(&compressed)
+        .assert()
+        .success();
+    assert_eq!(mode(&compressed), 0o464);
+
+    let out = test_dir.join("out");
+    crate::utils::cargo_bin()
+        .arg("d")
+        .arg(&compressed)
+        .arg("-d")
+        .arg(&out)
+        .assert()
+        .success();
+    assert_eq!(mode(&out.join("shared")), 0o464);
+
+    // The read-only output is replaced when the file is decompressed again
+    crate::utils::cargo_bin()
+        .args(["-y", "d"])
+        .arg(&compressed)
+        .arg("-d")
+        .arg(&out)
+        .assert()
+        .success();
+    assert_eq!(mode(&out.join("shared")), 0o464);
+}
+
 /// Zip entries compressed with Zstandard (method 93) must list and decompress (issue #1062).
 #[test]
 fn zip_with_zstd_entries() {

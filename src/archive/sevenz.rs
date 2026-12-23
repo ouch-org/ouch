@@ -16,9 +16,9 @@ use crate::{
     info,
     list::{FileInArchive, ListFileType},
     utils::{
-        BytesFmt, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, cd_into_same_dir_as,
-        copy_limited_decompression_shared, create_dir_inside_root, is_same_file_as_output, max_decompressed_bytes,
-        resolve_extraction_conflict, validate_dest_inside_root, validate_entry_path,
+        BytesFmt, CreatedDirs, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, cd_into_same_dir_as,
+        copy_limited_decompression_shared, is_same_file_as_output, max_decompressed_bytes, resolve_extraction_conflict,
+        validate_dest_inside_root, validate_entry_path,
     },
     warning,
 };
@@ -37,6 +37,7 @@ where
     let mut conflict_error = None;
     // The limit counts the output of all entries together
     let mut remaining = max_decompressed_bytes();
+    let mut dirs = CreatedDirs::new(output_path);
 
     let entry_extract_fn =
         |entry: &ArchiveEntry, reader: &mut dyn Read, _path: &PathBuf| -> Result<bool, sevenz_rust2::Error> {
@@ -60,7 +61,9 @@ where
 
             if entry.is_directory() {
                 info!("Directory {} created", PathFmt(&file_path));
-                if let Err(err) = create_dir_inside_root(output_path, &file_path) {
+                let mtime = entry.has_last_modified_date.then(|| entry.last_modified_date().into());
+                let mode = unix_mode(entry).filter(|mode| mode & 0o170000 == 0o040000);
+                if let Err(err) = dirs.create(&file_path, mode, mtime) {
                     conflict_error = Some(err);
                     return Ok(false);
                 }
@@ -76,7 +79,7 @@ where
 
                 info!("extracted ({}) {}", BytesFmt(entry.size()), PathFmt(&dest));
 
-                if let Err(err) = create_dir_inside_root(output_path, dest.parent().unwrap_or(output_path)) {
+                if let Err(err) = dirs.create(dest.parent().unwrap_or(output_path), None, None) {
                     conflict_error = Some(err);
                     return Ok(false);
                 }
@@ -89,6 +92,21 @@ where
                     }
                 };
 
+                #[cfg(unix)]
+                let file = {
+                    use fs_err::os::unix::fs::OpenOptionsExt;
+
+                    use crate::utils::sanitize_archive_mode;
+
+                    // A symlink stored by 7-Zip is written as a plain file and keeps the default mode
+                    let mode = unix_mode(entry).filter(|mode| mode & 0o170000 == 0o100000);
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(mode.map_or(0o666, sanitize_archive_mode))
+                        .open(&dest)?
+                };
+                #[cfg(not(unix))]
                 let file = fs::OpenOptions::new().write(true).create_new(true).open(&dest)?;
                 let mut writer = BufWriter::new(file);
                 copy_limited_decompression_shared(reader, &mut writer, &mut remaining)?;
@@ -97,9 +115,16 @@ where
                 // Surface mtime-set failures as warnings so users know timestamps weren't preserved
                 if let Err(e) = ft::set_file_handle_times(
                     writer.get_ref().file(),
-                    Some(ft::FileTime::from_system_time(entry.access_date().into())),
-                    Some(ft::FileTime::from_system_time(entry.last_modified_date().into())),
-                    Some(ft::FileTime::from_system_time(entry.creation_date().into())),
+                    // A time the archive does not store is left unchanged
+                    entry
+                        .has_access_date
+                        .then(|| ft::FileTime::from_system_time(entry.access_date().into())),
+                    entry
+                        .has_last_modified_date
+                        .then(|| ft::FileTime::from_system_time(entry.last_modified_date().into())),
+                    entry
+                        .has_creation_date
+                        .then(|| ft::FileTime::from_system_time(entry.creation_date().into())),
                 ) {
                     warning!("could not set timestamps on {}: {e}", PathFmt(&dest));
                 }
@@ -130,7 +155,14 @@ where
     }
     result?;
 
+    dirs.apply()?;
     Ok(files_unpacked)
+}
+
+/// Unix mode that 7-Zip keeps in the high bits of the attributes
+fn unix_mode(entry: &ArchiveEntry) -> Option<u32> {
+    let attributes = entry.windows_attributes;
+    (entry.has_windows_attributes && attributes & 0x8000 != 0).then_some(attributes >> 16)
 }
 
 /// List contents of `archive_path`, returning a vector of archive entries

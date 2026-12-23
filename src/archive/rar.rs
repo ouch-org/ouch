@@ -14,7 +14,7 @@ use crate::{
     info,
     list::{FileInArchive, ListFileType},
     utils::{
-        BytesFmt, PathFmt, canonical_dest_inside_root, create_dir_inside_root, resolve_extraction_conflict,
+        BytesFmt, CreatedDirs, PathFmt, canonical_dest_inside_root, resolve_extraction_conflict, set_permission_mode,
         validate_dest_inside_root, validate_entry_path,
     },
     warning,
@@ -32,13 +32,30 @@ pub fn unpack_archive(
     let staging = tempfile::Builder::new()
         .prefix(".ouch-tmp-")
         .tempdir_in(output_folder)?;
+    // Other users must not reach the files unrar first writes with the default mode
+    set_permission_mode(staging.path(), 0o700)?;
     // OUCH_MAX_DECOMPRESSED_BYTES does not limit RAR entries because UnRAR writes them itself
     extract_all(archive_path, staging.path(), password)?;
-    move_into_place(staging.path(), staging.path(), output_folder, question_policy)
+    let mut dirs = CreatedDirs::new(output_folder);
+    let files_unpacked = move_into_place(
+        staging.path(),
+        staging.path(),
+        output_folder,
+        &mut dirs,
+        question_policy,
+    )?;
+    dirs.apply()?;
+    Ok(files_unpacked)
 }
 
 /// Move each staged entry into `output_folder` at the same relative path.
-fn move_into_place(root: &Path, dir: &Path, output_folder: &Path, question_policy: QuestionPolicy) -> Result<u64> {
+fn move_into_place(
+    root: &Path,
+    dir: &Path,
+    output_folder: &Path,
+    dirs: &mut CreatedDirs,
+    question_policy: QuestionPolicy,
+) -> Result<u64> {
     let mut files_unpacked = 0;
     for entry in fs::read_dir(dir)? {
         let source = entry?.path();
@@ -46,19 +63,25 @@ fn move_into_place(root: &Path, dir: &Path, output_folder: &Path, question_polic
 
         validate_dest_inside_root(output_folder, &dest)?;
 
-        if fs::symlink_metadata(&source)?.is_dir() {
-            create_dir_inside_root(output_folder, &dest)?;
+        let metadata = fs::symlink_metadata(&source)?;
+        if metadata.is_dir() {
+            #[cfg(unix)]
+            let mode = Some(std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()));
+            #[cfg(not(unix))]
+            let mode = None;
+            dirs.create(&dest, mode, metadata.modified().ok())?;
             info!("Directory {} created", PathFmt(&dest));
-            files_unpacked += 1 + move_into_place(root, &source, output_folder, question_policy)?;
+            // unrar set the stored mode and entries cannot be moved out of a read-only folder
+            set_permission_mode(&source, 0o700)?;
+            files_unpacked += 1 + move_into_place(root, &source, output_folder, dirs, question_policy)?;
         } else if let Some(target) = resolve_extraction_conflict(&dest, question_policy)? {
             let target = canonical_dest_inside_root(output_folder, &target)?;
-            let metadata = fs::symlink_metadata(&source)?;
             // unrar sets the stored mode with special bits and without the umask
             #[cfg(unix)]
             if metadata.is_file() {
                 use std::os::unix::fs::PermissionsExt;
 
-                use crate::utils::{sanitize_archive_mode, set_permission_mode};
+                use crate::utils::sanitize_archive_mode;
 
                 let mode = sanitize_archive_mode(metadata.permissions().mode()) & !*crate::UMASK;
                 set_permission_mode(&source, mode)?;
