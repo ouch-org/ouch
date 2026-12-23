@@ -217,9 +217,6 @@ mod tree {
         }
 
         /// Print the file tree using Unicode line characters
-        ///
-        /// `max_depth` limits how many levels are shown, counting the root's
-        /// children as level 1. `None` prints every level.
         pub fn print(&self, out: &mut impl Write, max_depth: Option<u32>, show_size: bool) {
             for (i, (name, subtree)) in self.children.iter().enumerate() {
                 subtree.print_(out, name, "", i == self.children.len() - 1, 1, max_depth, show_size);
