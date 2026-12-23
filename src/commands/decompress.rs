@@ -20,7 +20,7 @@ use crate::{
     utils::{
         BytesFmt, LZMA_MEMLIMIT_KB, LimitedReader, MultiVolumeReader, PathFmt, copy_limited_decompression, file_size,
         io::{ReadSeek, lock_and_flush_output_stdio},
-        is_path_stdin, resolve_path_conflict, split_7z_volumes, user_wants_to_continue,
+        is_path_stdin, resolve_path_conflict, set_permission_mode, split_7z_volumes, user_wants_to_continue,
     },
     warning,
 };
@@ -208,13 +208,30 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
             let final_output_path = dir.join(file_name);
             #[cfg(unix)]
             let mut writer = {
+                use std::os::unix::fs::PermissionsExt;
+
                 use fs_err::os::unix::fs::OpenOptionsExt;
-                fs::OpenOptions::new()
+                // The output keeps the exact mode of the compressed file without special bits
+                let mode = match input_is_stdin {
+                    true => None,
+                    false => Some(fs::metadata(options.input_file_path)?.permissions().mode() & 0o777),
+                };
+                // An old output is replaced because it can be read-only
+                if let Err(err) = fs::remove_file(&final_output_path)
+                    && err.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(err.into());
+                }
+                let file = fs::OpenOptions::new()
                     .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(&final_output_path)?
+                    .create_new(true)
+                    .mode(mode.unwrap_or(0o666))
+                    .open(&final_output_path)?;
+                // The mode is set again because the umask applies when the file is created
+                if let Some(mode) = mode {
+                    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                }
+                file
             };
             #[cfg(not(unix))]
             let mut writer = fs::File::create(&final_output_path)?;
@@ -417,6 +434,19 @@ fn deduplicate_basename_wrapper(wrapper: &Path) -> Result<()> {
 
     // Promote inner entries one level up, all writes stay inside `wrapper`.
     let inner_dir = only_file_in_dir.path();
+    let permissions = fs::symlink_metadata(wrapper)?.permissions();
+    // The wrapper takes the mode and time of the inner folder but never a looser mode than it had
+    #[cfg(unix)]
+    let (permissions, modified) = {
+        use std::os::unix::fs::PermissionsExt;
+        let inner = fs::symlink_metadata(&inner_dir)?;
+        let mode = permissions.mode() & inner.permissions().mode();
+        (std::fs::Permissions::from_mode(mode), inner.modified()?)
+    };
+    // No other user can swap entries while they move
+    set_permission_mode(wrapper, 0o700)?;
+    // Entries cannot be moved out of a read-only folder
+    set_permission_mode(&inner_dir, 0o700)?;
 
     let mut staged: Option<tempfile::TempPath> = None;
     for entry in fs::read_dir(&inner_dir)? {
@@ -429,10 +459,10 @@ fn deduplicate_basename_wrapper(wrapper: &Path) -> Result<()> {
                 .tempfile_in(wrapper)?
                 .into_temp_path();
             fs::remove_file(&tmp)?;
-            fs::rename(entry.path(), &tmp)?;
+            move_entry(&entry, &tmp)?;
             staged = Some(tmp);
         } else {
-            fs::rename(entry.path(), wrapper.join(name))?;
+            move_entry(&entry, &wrapper.join(name))?;
         }
     }
 
@@ -441,7 +471,23 @@ fn deduplicate_basename_wrapper(wrapper: &Path) -> Result<()> {
         fs::rename(&tmp, wrapper.join(wrapper_name))?;
         let _ = tmp.keep();
     }
+    #[cfg(unix)]
+    fs::File::open(wrapper)?.file().set_modified(modified)?;
+    fs::set_permissions(wrapper, permissions)?;
 
+    Ok(())
+}
+
+/// Rename an entry and give a folder the write access it needs to move to another parent
+fn move_entry(entry: &fs::DirEntry, target: &Path) -> Result<()> {
+    if !entry.file_type()?.is_dir() {
+        fs::rename(entry.path(), target)?;
+        return Ok(());
+    }
+    let permissions = entry.metadata()?.permissions();
+    set_permission_mode(&entry.path(), 0o700)?;
+    fs::rename(entry.path(), target)?;
+    fs::set_permissions(target, permissions)?;
     Ok(())
 }
 
