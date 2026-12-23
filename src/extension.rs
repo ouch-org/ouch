@@ -296,11 +296,12 @@ pub fn flatten_compression_formats(extensions: &[Extension]) -> Vec<CompressionF
 ///
 /// E.g.: `build_suggestion("file.bz.xz", ".tar")` results in `Some("file.tar.bz.xz")`
 pub fn build_archive_file_suggestion(path: &Path, suggested_extension: &str) -> Option<String> {
-    let path = path.to_string_lossy();
-    let mut rest = &*path;
+    // Only inspect the file name, so dots in parent directories are never treated as extensions
+    let file_name = path.file_name()?.to_string_lossy().into_owned();
+    let mut rest = file_name.as_str();
     let mut position_to_insert = 0;
 
-    // Walk through the path to find the first supported compression extension
+    // Walk through the file name to find the first supported compression extension
     while let Some(pos) = rest.find('.') {
         // Use just the text located after the dot we found
         rest = &rest[pos + 1..];
@@ -312,13 +313,19 @@ pub fn build_archive_file_suggestion(path: &Path, suggested_extension: &str) -> 
             &rest[..idx]
         };
 
+        // Match extensions case-insensitively, the same way format parsing does
+        let is_supported = SUPPORTED_EXTENSIONS
+            .iter()
+            .chain(SUPPORTED_ALIASES)
+            .any(|extension| extension.eq_ignore_ascii_case(maybe_extension));
+
         // If the extension we got is a supported extension, generate the suggestion
         // at the position we found
-        if SUPPORTED_EXTENSIONS.contains(&maybe_extension) || SUPPORTED_ALIASES.contains(&maybe_extension) {
-            let mut path = path.to_string();
-            path.insert_str(position_to_insert - 1, suggested_extension);
+        if is_supported {
+            let mut suggested_file_name = file_name.clone();
+            suggested_file_name.insert_str(position_to_insert - 1, suggested_extension);
 
-            return Some(path);
+            return Some(path.with_file_name(suggested_file_name).to_string_lossy().into_owned());
         }
     }
 
@@ -425,6 +432,20 @@ mod tests {
         assert_eq!(
             build_archive_file_suggestion(Path::new("linux.pkg.info.zst"), ".tar").unwrap(),
             "linux.pkg.info.tar.zst"
+        );
+        // Only the file name is inspected, never dots in parent directories
+        assert_eq!(
+            build_archive_file_suggestion(Path::new("dir.gz.d/linux.zst"), ".tar").unwrap(),
+            Path::new("dir.gz.d")
+                .join("linux.tar.zst")
+                .to_string_lossy()
+                .into_owned()
+        );
+        assert_eq!(build_archive_file_suggestion(Path::new("dir.gz.d/linux"), ".tar"), None);
+        // Extensions are matched case-insensitively, like format parsing
+        assert_eq!(
+            build_archive_file_suggestion(Path::new("linux.PKG.ZST"), ".tar").unwrap(),
+            "linux.PKG.tar.ZST"
         );
     }
 
