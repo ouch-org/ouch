@@ -163,8 +163,10 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
     Ok(files_unpacked)
 }
 
-/// List contents of `archive`, returning a vector of archive entries
-pub fn list_archive(mut archive: tar::Archive<impl Read>) -> Result<impl Iterator<Item = Result<FileInArchive>>> {
+/// List contents of `archive`, yielding each entry as soon as its header is read
+pub fn list_archive<R: Read>(
+    archive: &mut tar::Archive<R>,
+) -> Result<impl Iterator<Item = Result<FileInArchive>> + '_> {
     let entries = archive.entries()?.map(|file| {
         let file = file?;
         let path = file.path()?.into_owned();
@@ -173,7 +175,7 @@ pub fn list_archive(mut archive: tar::Archive<impl Read>) -> Result<impl Iterato
         Ok(FileInArchive { path, file_type, size })
     });
 
-    Ok(entries.collect::<Vec<_>>().into_iter())
+    Ok(entries)
 }
 
 fn get_file_type(header: &tar::Header, file: &tar::Entry<impl Read>) -> Result<ListFileType> {
