@@ -3,6 +3,7 @@
 #![warn(missing_docs)]
 
 use std::{
+    collections::HashMap,
     ffi::OsString,
     path::{Path, PathBuf},
 };
@@ -221,6 +222,27 @@ pub fn check_first_format_when_compressing<'a>(formats: &'a [Extension], output_
             ))
             .into()
     })
+}
+
+/// Refuse different inputs with the same name.
+///
+/// An archive stores each input under its last name and equal names would replace each other when unpacked.
+pub fn check_inputs_with_same_name(files: &[PathBuf], output_path: &Path) -> Result<()> {
+    let mut names = HashMap::new();
+    for file in files {
+        if let Some(other) = names.insert(file.file_name(), file)
+            && other != file
+        {
+            return Err(
+                FinalError::with_title(format!("Cannot compress to {}", PathFmt(output_path)))
+                    .detail(format!("{} and {} have the same name", PathFmt(other), PathFmt(file)))
+                    .detail("One would replace the other when the archive is unpacked")
+                    .hint("Rename one of them or compress them separately")
+                    .into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Check if compression is invalid because an archive format is necessary.

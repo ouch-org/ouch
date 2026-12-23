@@ -612,6 +612,28 @@ fn broken_symlink_stored_successfully_when_format_supports_it() -> Result<()> {
     Ok(())
 }
 
+/// Different inputs with the same name are refused before an old archive is replaced.
+#[test]
+fn compress_refuses_inputs_with_same_name() {
+    for format in ["tar", "zip", "7z"] {
+        let (_tempdir, dir) = testdir().unwrap();
+        for parent in ["a", "b"] {
+            fs::create_dir(dir.join(parent)).unwrap();
+            fs::write(dir.join(parent).join("x"), parent).unwrap();
+        }
+        let archive = dir.join(format!("archive.{format}"));
+        fs::write(&archive, "old").unwrap();
+
+        crate::utils::cargo_bin()
+            .args(["--yes", "compress"])
+            .args([dir.join("a/x"), dir.join("b/x"), archive.clone()])
+            .assert()
+            .failure();
+
+        assert_eq!("old", fs::read_to_string(&archive).unwrap(), "{format}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn special_files_are_skipped_when_compressing() {

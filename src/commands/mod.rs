@@ -117,6 +117,8 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 formats_from_flag.as_deref(),
             )?;
 
+            check::check_inputs_with_same_name(&files, &output_path)?;
+
             let output_is_input = output_path
                 .canonicalize()
                 .is_ok_and(|out| files.iter().any(|f| f.canonicalize().is_ok_and(|f| f == out)));
