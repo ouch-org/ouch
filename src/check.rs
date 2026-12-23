@@ -3,7 +3,7 @@
 #![warn(missing_docs)]
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     path::{Path, PathBuf},
 };
@@ -14,8 +14,8 @@ use crate::{
     extension::{Extension, build_archive_file_suggestion},
     info_accessible,
     utils::{
-        NoQuotePathFmt, PathFmt, append_ascii_suffix_to_os_str, pretty_format_list_of_paths, try_infer_format,
-        user_wants_to_continue,
+        FileVisibilityPolicy, NoQuotePathFmt, PathFmt, append_ascii_suffix_to_os_str, pretty_format_list_of_paths,
+        try_infer_format, user_wants_to_continue,
     },
     warning,
 };
@@ -224,22 +224,35 @@ pub fn check_first_format_when_compressing<'a>(formats: &'a [Extension], output_
     })
 }
 
-/// Refuse different inputs with the same name.
-///
-/// An archive stores each input under its last name and equal names would replace each other when unpacked.
-pub fn check_inputs_with_same_name(files: &[PathBuf], output_path: &Path) -> Result<()> {
-    let mut names = HashMap::new();
+/// Refuse files that would replace each other when the archive is unpacked.
+pub fn check_files_with_same_name(files: &[PathBuf], output_path: &Path, policy: &FileVisibilityPolicy) -> Result<()> {
+    // An archive stores each input under its last name
+    let mut last_names = HashSet::new();
+    if files.iter().all(|file| last_names.insert(file.file_name())) {
+        return Ok(());
+    }
+
+    let is_folder = |path: &Path| path.symlink_metadata().is_ok_and(|metadata| metadata.is_dir());
+    let mut stored = HashMap::new();
     for file in files {
-        if let Some(other) = names.insert(file.file_name(), file)
-            && other != file
-        {
-            return Err(
-                FinalError::with_title(format!("Cannot compress to {}", PathFmt(output_path)))
-                    .detail(format!("{} and {} have the same name", PathFmt(other), PathFmt(file)))
-                    .detail("One would replace the other when the archive is unpacked")
-                    .hint("Rename one of them or compress them separately")
-                    .into(),
-            );
+        let parent = file.parent().unwrap_or(file);
+        let paths = policy.workaround_build_walker_or_broken_link_path(file, file.as_os_str());
+        for path in paths.flatten() {
+            let name = path.strip_prefix(parent).unwrap_or(&path).to_path_buf();
+            if let Some(other) = stored.insert(name, path.clone())
+                && !(is_folder(&other) && is_folder(&path))
+            {
+                return Err(
+                    FinalError::with_title(format!("Cannot compress to {}", PathFmt(output_path)))
+                        .detail(format!(
+                            "{} and {} would get the same name in the archive",
+                            PathFmt(&other),
+                            PathFmt(&path)
+                        ))
+                        .hint("Rename one of them or compress them separately")
+                        .into(),
+                );
+            }
         }
     }
     Ok(())

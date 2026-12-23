@@ -8,6 +8,7 @@ use std::{ffi::OsStr, path::PathBuf};
 
 use bstr::ByteSlice;
 use decompress::{DecompressOptions, PreparedTarget, prepare_decompress_target};
+use indexmap::IndexSet;
 use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use utils::colors;
 
@@ -117,7 +118,9 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 formats_from_flag.as_deref(),
             )?;
 
-            check::check_inputs_with_same_name(&files, &output_path)?;
+            // An input given twice is packed once
+            let files: Vec<PathBuf> = IndexSet::<PathBuf>::from_iter(files).into_iter().collect();
+            check::check_files_with_same_name(&files, &output_path, &file_visibility_policy)?;
 
             let output_is_input = output_path
                 .canonicalize()

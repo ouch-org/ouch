@@ -612,24 +612,39 @@ fn broken_symlink_stored_successfully_when_format_supports_it() -> Result<()> {
     Ok(())
 }
 
-/// Different inputs with the same name are refused before an old archive is replaced.
+/// Files that would replace each other are refused before an old archive is replaced.
 #[test]
-fn compress_refuses_inputs_with_same_name() {
+fn compress_refuses_files_with_same_name() {
     for format in ["tar", "zip", "7z"] {
         let (_tempdir, dir) = testdir().unwrap();
         for parent in ["a", "b"] {
-            fs::create_dir(dir.join(parent)).unwrap();
-            fs::write(dir.join(parent).join("x"), parent).unwrap();
+            fs::create_dir_all(dir.join(parent).join("x")).unwrap();
+            fs::write(dir.join(parent).join("x").join(parent), parent).unwrap();
         }
         let archive = dir.join(format!("archive.{format}"));
+        let compress = || {
+            crate::utils::cargo_bin()
+                .args(["--yes", "compress"])
+                .args(["a/x", "b/x", "a/x"].map(|input| dir.join(input)))
+                .arg(&archive)
+                .assert()
+        };
+
+        // Folders are merged and an input given twice is packed once
+        compress().success();
+        let output = dir.join("output");
+        ouch!("-A", "d", &archive, "-d", &output);
+        for name in ["a", "b"] {
+            assert_eq!(
+                name,
+                fs::read_to_string(output.join("x").join(name)).unwrap(),
+                "{format}"
+            );
+        }
+
+        fs::write(dir.join("b/x/a"), "other").unwrap();
         fs::write(&archive, "old").unwrap();
-
-        crate::utils::cargo_bin()
-            .args(["--yes", "compress"])
-            .args([dir.join("a/x"), dir.join("b/x"), archive.clone()])
-            .assert()
-            .failure();
-
+        compress().failure();
         assert_eq!("old", fs::read_to_string(&archive).unwrap(), "{format}");
     }
 }

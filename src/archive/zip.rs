@@ -3,6 +3,7 @@
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
+    collections::HashSet,
     io::{self, prelude::*},
     path::{Path, PathBuf},
     time::SystemTime,
@@ -228,6 +229,7 @@ where
         return Err(error.into());
     }
 
+    let mut folders = HashSet::new();
     for explicit_path in input_filenames {
         let previous_location = cd_into_same_dir_as(explicit_path)?;
         let _cwd_guard = crate::utils::CwdGuard::new(previous_location);
@@ -291,6 +293,10 @@ where
                     io::copy(&mut file, &mut writer)?;
                 }
                 FileType::Directory => {
+                    // Folders with the same name are merged but zip refuses a name twice
+                    if !folders.insert(path) {
+                        continue;
+                    }
                     let options = default_options.last_modified_time(get_last_modified_time(&metadata));
                     #[cfg(unix)]
                     let options = options.unix_permissions(mode);
