@@ -93,6 +93,15 @@ fn ui_test_err_compress_missing_extension() {
 }
 
 #[test]
+fn ui_test_err_compress_multiple_files_without_archive() {
+    let (_dropper, dir) = testdir().unwrap();
+
+    create_files_in(dir, &["a", "b"]);
+
+    ui!(run_ouch("ouch compress a b dir.gz.d/file.GZ.old.BZ3.xz", dir));
+}
+
+#[test]
 fn ui_test_err_decompress_missing_extension() {
     let (_dropper, dir) = testdir().unwrap();
 
