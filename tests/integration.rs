@@ -54,7 +54,6 @@ enum MainDirectoryExtension {
 #[derive(Arbitrary, Debug, Display)]
 #[display(style = "lowercase")]
 enum FileExtension {
-    Bz,
     Bz2,
     #[cfg(feature = "bzip3")]
     Bz3,

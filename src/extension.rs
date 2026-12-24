@@ -17,7 +17,6 @@ use crate::{
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "tar",
     "zip",
-    "bz",
     "bz2",
     "bz3",
     "gz",
@@ -38,9 +37,9 @@ pub const SUPPORTED_ALIASES: &[&str] = &[
 ];
 
 #[cfg(not(feature = "unrar"))]
-pub const PRETTY_SUPPORTED_EXTENSIONS: &str = "tar, zip, bz, bz2, bz3, gz, lz4, xz, lzma, lz, sz, zst, 7z";
+pub const PRETTY_SUPPORTED_EXTENSIONS: &str = "tar, zip, bz2, bz3, gz, lz4, xz, lzma, lz, sz, zst, 7z";
 #[cfg(feature = "unrar")]
-pub const PRETTY_SUPPORTED_EXTENSIONS: &str = "tar, zip, bz, bz2, bz3, gz, lz4, xz, lzma, lz, sz, zst, rar, 7z";
+pub const PRETTY_SUPPORTED_EXTENSIONS: &str = "tar, zip, bz2, bz3, gz, lz4, xz, lzma, lz, sz, zst, rar, 7z";
 
 pub const PRETTY_SUPPORTED_ALIASES: &str = "tgz, tbz, tlz4, txz, tlzma, tsz, tzst, tlz, cbt, cbz, epub, cb7, cbr";
 
@@ -95,7 +94,7 @@ impl fmt::Display for Extension {
 pub enum CompressionFormat {
     /// .gz
     Gzip,
-    /// .bz .bz2
+    /// .bz2
     Bzip,
     /// .bz3
     Bzip3,
@@ -140,7 +139,7 @@ impl CompressionFormat {
             SevenZip => "7z",
             Brotli => "br",
             Gzip => "gz",
-            Bzip => "bz",
+            Bzip => "bz2",
             Bzip3 => "bz3",
             Lz4 => "lz4",
             Xz => "xz",
@@ -165,7 +164,7 @@ fn slice_to_extension(ext: &[u8]) -> Option<Extension> {
         b"tsz" => [Tar, Snappy].as_slice(),
         b"tzst" => [Tar, Zstd].as_slice(),
         b"zip" | b"cbz" | b"epub" => [Zip].as_slice(),
-        b"bz" | b"bz2" => [Bzip].as_slice(),
+        b"bz2" => [Bzip].as_slice(),
         b"bz3" => [Bzip3].as_slice(),
         b"gz" => [Gzip].as_slice(),
         b"lz4" => [Lz4].as_slice(),
@@ -372,6 +371,17 @@ mod tests {
         assert!(parse_format_flag("tar.gz.unknown").is_err());
         assert!(parse_format_flag(".tar.gz.unknown").is_err());
         assert!(parse_format_flag(".tar.!@#.gz").is_err());
+    }
+
+    #[test]
+    fn bz_is_not_treated_as_bzip2() {
+        assert!(!SUPPORTED_EXTENSIONS.contains(&"bz"));
+        assert_eq!(
+            separate_known_extensions_from_name("file.bz".as_ref()).unwrap(),
+            ("file.bz".as_ref(), vec![])
+        );
+        assert_eq!(parse_format_flag("bz2").unwrap(), vec![Extension::new([Bzip], "bz2")]);
+        assert!(parse_format_flag("bz").is_err());
     }
 
     #[test]
