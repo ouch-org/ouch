@@ -34,6 +34,8 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
 
     let mut files_unpacked = 0;
     let mut dirs = CreatedDirs::new(output_folder);
+    // Later hard links need the new path of a file that the user renamed
+    let mut renamed = HashMap::new();
 
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -106,7 +108,7 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
                     continue;
                 };
                 let dest = canonical_dest_inside_root(output_folder, &dest)?;
-                fs::hard_link(&full_target_path, &dest)?;
+                fs::hard_link(renamed.get(&full_target_path).unwrap_or(&full_target_path), &dest)?;
                 written = Some(dest);
             }
             tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse => {
@@ -144,9 +146,11 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
             }
         }
 
-        let unpacked_path = match written {
-            Some(path) => path,
-            None => output_folder.join(entry.path()?),
+        let path = output_folder.join(entry.path()?);
+        let unpacked_path = written.unwrap_or_else(|| path.clone());
+        match unpacked_path.file_name() == path.file_name() {
+            true => renamed.remove(&path),
+            false => renamed.insert(path, unpacked_path.clone()),
         };
 
         if entry.header().entry_type().is_dir() {
@@ -291,6 +295,8 @@ where
                 let inode_identifier = (metadata.dev(), metadata.ino());
 
                 match seen_inode.get(&inode_identifier) {
+                    // The file is already stored under this name
+                    Some(target_path) if *target_path == path => continue,
                     Some(target_path) => {
                         let mut header = tar::Header::new_gnu();
                         header.set_entry_type(tar::EntryType::Link);

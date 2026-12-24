@@ -159,6 +159,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 &output_path,
                 question_policy,
                 QuestionAction::Compression,
+                || check::check_inputs_can_be_read(&files, &output_path, &file_visibility_policy),
             )? {
                 Some(writer) => writer,
                 None => return Ok(()),
@@ -246,6 +247,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             let mut files_output_paths: Vec<_> = vec![];
             let mut files_extensions: Vec<Vec<_>> = vec![];
 
+            let with_format = args.format.is_some();
             if let Some(format) = args.format {
                 let format = parse_format_flag(&format)?;
                 for path in files.iter() {
@@ -309,6 +311,14 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             } else {
                 INITIAL_CURRENT_DIR.clone()
             };
+
+            // With --format the outputs keep the names of the inputs unless an input is in the output folder
+            if with_format && !files.iter().any(|path| path.parent() == Some(&output_dir)) {
+                files_output_paths = files
+                    .iter()
+                    .filter_map(|path| path.file_name().map(Into::into))
+                    .collect();
+            }
 
             // Per-input output paths for single-file outputs and archive wrapper dirs.
             let output_file_paths: Vec<PathBuf> = files_output_paths

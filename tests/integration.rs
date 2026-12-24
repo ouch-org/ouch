@@ -612,7 +612,7 @@ fn broken_symlink_stored_successfully_when_format_supports_it() -> Result<()> {
     Ok(())
 }
 
-/// Files that would replace each other are refused before an old archive is replaced.
+/// Different files that would replace each other are refused before an old archive is replaced.
 #[test]
 fn compress_refuses_files_with_same_name() {
     for format in ["tar", "zip", "7z"] {
@@ -620,7 +620,10 @@ fn compress_refuses_files_with_same_name() {
         for parent in ["a", "b"] {
             fs::create_dir_all(dir.join(parent).join("x")).unwrap();
             fs::write(dir.join(parent).join("x").join(parent), parent).unwrap();
+            fs::write(dir.join(parent).join("x/same"), "same").unwrap();
         }
+        fs::write(dir.join("a/x/hard"), "hard").unwrap();
+        fs::hard_link(dir.join("a/x/hard"), dir.join("b/x/hard")).unwrap();
         let archive = dir.join(format!("archive.{format}"));
         let compress = || {
             crate::utils::cargo_bin()
@@ -630,11 +633,11 @@ fn compress_refuses_files_with_same_name() {
                 .assert()
         };
 
-        // Folders are merged and an input given twice is packed once
+        // Folders and equal files are merged and an input given twice is packed once
         compress().success();
         let output = dir.join("output");
         ouch!("-A", "d", &archive, "-d", &output);
-        for name in ["a", "b"] {
+        for name in ["a", "b", "same", "hard"] {
             assert_eq!(
                 name,
                 fs::read_to_string(output.join("x").join(name)).unwrap(),
@@ -647,6 +650,30 @@ fn compress_refuses_files_with_same_name() {
         compress().failure();
         assert_eq!("old", fs::read_to_string(&archive).unwrap(), "{format}");
     }
+}
+
+/// An old archive is kept when an input cannot be read.
+#[cfg(unix)]
+#[test]
+fn compress_keeps_old_archive_when_input_is_locked() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tempdir, dir) = testdir().unwrap();
+    let (locked, archive) = (dir.join("locked"), dir.join("archive.tar"));
+    fs::write(&locked, "data").unwrap();
+    fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root can read every file
+    if fs::File::open(&locked).is_ok() {
+        return;
+    }
+
+    fs::write(&archive, "old").unwrap();
+    crate::utils::cargo_bin()
+        .args(["--yes", "compress"])
+        .args([&locked, &archive])
+        .assert()
+        .failure();
+    assert_eq!("old", fs::read_to_string(&archive).unwrap());
 }
 
 #[cfg(unix)]
@@ -3091,6 +3118,29 @@ fn decompress_single_file_overwrite_keeps_hard_link_target() {
     assert_eq!("new", fs::read_to_string(dir.join("f.txt")).unwrap());
 }
 
+/// Hard links use the new name of a renamed file.
+#[cfg(unix)]
+#[test]
+fn decompress_hard_link_to_renamed_file() {
+    let (_tempdir, dir) = testdir().unwrap();
+    fs::create_dir(dir.join("in")).unwrap();
+    fs::write(dir.join("in/a"), "new").unwrap();
+    fs::hard_link(dir.join("in/a"), dir.join("in/b")).unwrap();
+    ouch!("c", dir.join("in/a"), dir.join("in/b"), dir.join("links.tar"));
+    fs::write(dir.join("a"), "old").unwrap();
+
+    crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["decompress", "--here", "links.tar"])
+        .write_stdin("r\n")
+        .assert()
+        .success();
+
+    for (name, content) in [("a", "old"), ("a_1", "new"), ("b", "new")] {
+        assert_eq!(content, fs::read_to_string(dir.join(name)).unwrap(), "{name}");
+    }
+}
+
 /// An entry named like an input is skipped, the run fails and --remove keeps the archive.
 #[test]
 fn decompress_entry_never_replaces_input() {
@@ -3152,6 +3202,10 @@ fn decompress_with_format_keeps_input() {
 
     assert_eq!(before, fs::read(dir.join("x")).unwrap());
     assert_eq!("content", fs::read_to_string(dir.join("x-output")).unwrap());
+
+    // In another folder the output keeps the name of the input
+    ouch!("d", "--format", "gz", dir.join("x"), "--dir", dir.join("output"));
+    assert_eq!("content", fs::read_to_string(dir.join("output/x")).unwrap());
 }
 
 /// With --yes an old output is only replaced when its own input is decompressed.
