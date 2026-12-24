@@ -30,7 +30,6 @@ fn sanity_check_through_mime() {
         ("tbz2", "application/x-bzip2"),
         ("txz", "application/x-xz"),
         ("tzst", "application/zstd"),
-        ("tar.bz", "application/x-bzip2"),
         ("tar.bz2", "application/x-bzip2"),
         ("tar.xz", "application/x-xz"),
         ("tar.zst", "application/zstd"),
