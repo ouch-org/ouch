@@ -289,7 +289,7 @@ impl<R: Read> LimitedReader<R> {
 }
 
 pub fn copy_limited_decompression<R: Read, W: Write>(reader: R, writer: &mut W) -> io::Result<u64> {
-    copy_limited_decompression_shared(reader, writer, &mut max_decompressed_bytes())
+    io::copy(&mut LimitedReader::new(reader), writer)
 }
 
 /// Copies and subtracts the bytes from a limit that all entries of one archive share
@@ -297,14 +297,44 @@ pub fn copy_limited_decompression_shared<R: Read, W: Write>(
     reader: R,
     writer: &mut W,
     remaining: &mut u64,
+    buffer: &mut [u8],
 ) -> io::Result<u64> {
     let mut limited = LimitedReader {
         inner: reader,
         remaining: *remaining,
     };
-    let copied = io::copy(&mut limited, writer);
+    let copied = copy_with_buffer(&mut limited, writer, buffer);
     *remaining = limited.remaining;
     copied
+}
+
+/// Bytes moved per read and write between a file and a decoder or encoder.
+/// `io::copy` moves 8 KiB at a time, which takes 190 000 writes for a 1.5 GB file
+pub const COPY_BUFFER_SIZE: usize = 128 * 1024;
+
+/// A buffer for [`copy_with_buffer`], allocate it once when copying many archive entries
+pub fn copy_buffer() -> Vec<u8> {
+    vec![0; COPY_BUFFER_SIZE]
+}
+
+/// Like `io::copy` but through `buffer`, so a decoder can fill all of it in one call
+/// and the writer gets it in one write
+pub fn copy_with_buffer<R: Read + ?Sized, W: Write + ?Sized>(
+    reader: &mut R,
+    writer: &mut W,
+    buffer: &mut [u8],
+) -> io::Result<u64> {
+    let mut copied = 0;
+    loop {
+        let read = match reader.read(buffer) {
+            Ok(0) => return Ok(copied),
+            Ok(read) => read,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        writer.write_all(&buffer[..read])?;
+        copied += read as u64;
+    }
 }
 
 impl<R: Read> Read for LimitedReader<R> {

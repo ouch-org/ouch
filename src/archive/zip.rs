@@ -44,6 +44,7 @@ where
     let mut archive = ZipArchive::new(reader)?;
     // The limit counts the output of all entries together
     let mut remaining = max_decompressed_bytes();
+    let mut buffer = crate::utils::copy_buffer();
     let mut dirs = CreatedDirs::new(output_folder);
 
     for idx in 0..archive.len() {
@@ -126,7 +127,7 @@ where
                     #[cfg(not(unix))]
                     let mut output_file = fs::OpenOptions::new().write(true).create_new(true).open(file_path)?;
                     {
-                        copy_limited_decompression_shared(&mut file, &mut output_file, &mut remaining)?;
+                        copy_limited_decompression_shared(&mut file, &mut output_file, &mut remaining, &mut buffer)?;
                     }
                     set_last_modified_time(&file, &output_file)?;
                     #[cfg(unix)]
@@ -203,6 +204,7 @@ where
 {
     let mut writer = zip::ZipWriter::new(writer);
     let output_handle = Handle::from_path(output_path);
+    let mut buffer = crate::utils::copy_buffer();
 
     // always use ZIP64 to allow compression of files larger than 4GB
     // the format is widely supported and the 20B cost is negligible
@@ -288,7 +290,7 @@ where
                     let last_modified_time = options.last_modified_time(get_last_modified_time(&metadata));
 
                     writer.start_file(entry_name, encrypted(last_modified_time))?;
-                    io::copy(&mut file, &mut writer)?;
+                    crate::utils::copy_with_buffer(&mut file, &mut writer, &mut buffer)?;
                 }
                 FileType::Directory => {
                     let options = default_options.last_modified_time(get_last_modified_time(&metadata));

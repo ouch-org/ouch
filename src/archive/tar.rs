@@ -34,6 +34,7 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
 
     let mut files_unpacked = 0;
     let mut dirs = CreatedDirs::new(output_folder);
+    let mut buffer = utils::copy_buffer();
 
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -113,7 +114,7 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
                     // The tar crate keeps the holes of a sparse file
                     entry.unpack(&target)?;
                 } else {
-                    write_file(&mut entry, &target)?;
+                    write_file(&mut entry, &target, &mut buffer)?;
                 }
                 written = Some(dest);
             }
@@ -164,7 +165,7 @@ pub fn list_archive<R: Read>(
 }
 
 /// Write a file with its final mode from the start like GNU tar and bsdtar
-fn write_file(entry: &mut tar::Entry<impl Read>, dest: &Path) -> Result<()> {
+fn write_file(entry: &mut tar::Entry<impl Read>, dest: &Path, buffer: &mut [u8]) -> Result<()> {
     let mtime = entry.header().mtime().ok().and_then(unix_time);
     #[cfg(unix)]
     let mut file = {
@@ -182,7 +183,7 @@ fn write_file(entry: &mut tar::Entry<impl Read>, dest: &Path) -> Result<()> {
     };
     #[cfg(not(unix))]
     let mut file = fs::OpenOptions::new().write(true).create_new(true).open(dest)?;
-    io::copy(entry, &mut file)?;
+    utils::copy_with_buffer(entry, &mut file, buffer)?;
     if let Some(mtime) = mtime {
         file.file()
             .set_times(std::fs::FileTimes::new().set_accessed(mtime).set_modified(mtime))?;

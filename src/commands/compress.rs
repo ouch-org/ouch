@@ -15,7 +15,7 @@ use crate::{
     extension::{CompressionFormat::*, Extension, split_first_compression_format},
     info_accessible,
     utils::{
-        BytesFmt, FileVisibilityPolicy, file_size,
+        BytesFmt, FileVisibilityPolicy, copy_buffer, copy_with_buffer, file_size,
         io::lock_and_flush_output_stdio,
         threads::{logical_thread_count, physical_thread_count},
         user_wants_to_continue,
@@ -186,7 +186,7 @@ pub fn compress_files(
         Gzip | Bzip | Bzip3 | Lz4 | Lzma | Xz | Lzip | Snappy | Zstd | Brotli => {
             writer = chain_writer_encoder(&first_format, writer)?;
             let mut reader = fs::File::open(&files[0])?;
-            io::copy(&mut reader, &mut writer)?;
+            copy_with_buffer(&mut reader, &mut writer, &mut copy_buffer())?;
             info_accessible!("Input file size: {}", BytesFmt(file_size(&files[0])?));
         }
         Tar => {
