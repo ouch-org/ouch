@@ -309,7 +309,7 @@ pub fn copy_limited_decompression_shared<R: Read, W: Write>(
 }
 
 /// Bytes moved per read and write between a file and a decoder or encoder.
-/// `io::copy` moves 8 KiB at a time, which takes 190 000 writes for a 1.5 GB file
+/// `io::copy` moved 8 KiB at a time on these paths, 190 000 writes for a 1.5 GB file
 pub const COPY_BUFFER_SIZE: usize = 128 * 1024;
 
 /// A buffer for [`copy_with_buffer`], allocate it once when copying many archive entries
@@ -324,6 +324,7 @@ pub fn copy_with_buffer<R: Read + ?Sized, W: Write + ?Sized>(
     writer: &mut W,
     buffer: &mut [u8],
 ) -> io::Result<u64> {
+    debug_assert!(!buffer.is_empty(), "an empty buffer would end the copy at once");
     let mut copied = 0;
     loop {
         let read = match reader.read(buffer) {
@@ -780,6 +781,14 @@ mod tests {
         assert_eq!(copied.unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(remaining, 0);
         assert_eq!(output, b"1234561234");
+
+        // Ending exactly at the limit is fine, and so is an empty entry after it
+        let mut remaining = 6;
+        let copied = copy_limited_decompression_shared(&b"123456"[..], &mut output, &mut remaining, &mut buffer);
+        assert_eq!(copied.unwrap(), 6);
+        let copied = copy_limited_decompression_shared(&b""[..], &mut output, &mut remaining, &mut buffer);
+        assert_eq!(copied.unwrap(), 0);
+        assert_eq!(remaining, 0);
     }
 
     #[test]
