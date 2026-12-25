@@ -297,11 +297,12 @@ pub fn flatten_compression_formats(extensions: &[Extension]) -> Vec<CompressionF
 ///
 /// E.g.: `build_suggestion("file.bz.xz", ".tar")` results in `Some("file.tar.bz.xz")`
 pub fn build_archive_file_suggestion(path: &Path, suggested_extension: &str) -> Option<String> {
-    let path = path.to_string_lossy();
-    let mut rest = &*path;
+    // Only look at the file name, so dots in parent directories are ignored.
+    let file_name = path.file_name()?.to_string_lossy();
+    let mut rest = &*file_name;
     let mut position_to_insert = 0;
 
-    // Walk through the path to find the first supported compression extension
+    // Walk through the file name to find the first supported compression extension
     while let Some(pos) = rest.find('.') {
         // Use just the text located after the dot we found
         rest = &rest[pos + 1..];
@@ -315,11 +316,15 @@ pub fn build_archive_file_suggestion(path: &Path, suggested_extension: &str) -> 
 
         // If the extension we got is a supported extension, generate the suggestion
         // at the position we found
-        if SUPPORTED_EXTENSIONS.contains(&maybe_extension) || SUPPORTED_ALIASES.contains(&maybe_extension) {
-            let mut path = path.to_string();
-            path.insert_str(position_to_insert - 1, suggested_extension);
+        if SUPPORTED_EXTENSIONS
+            .iter()
+            .chain(SUPPORTED_ALIASES.iter())
+            .any(|extension| extension.eq_ignore_ascii_case(maybe_extension))
+        {
+            let mut suggested_name = file_name.clone().into_owned();
+            suggested_name.insert_str(position_to_insert - 1, suggested_extension);
 
-            return Some(path);
+            return Some(path.with_file_name(suggested_name).to_string_lossy().into_owned());
         }
     }
 
@@ -426,6 +431,18 @@ mod tests {
         assert_eq!(
             build_archive_file_suggestion(Path::new("linux.pkg.info.zst"), ".tar").unwrap(),
             "linux.pkg.info.tar.zst"
+        );
+        assert_eq!(
+            build_archive_file_suggestion(Path::new("dir.gz.d/out.zst"), ".tar").unwrap(),
+            "dir.gz.d/out.tar.zst"
+        );
+        assert_eq!(
+            build_archive_file_suggestion(Path::new("OUT.GZ"), ".tar").unwrap(),
+            "OUT.tar.GZ"
+        );
+        assert_eq!(
+            build_archive_file_suggestion(Path::new("dir.zip.d/OUT.ZST"), ".tar").unwrap(),
+            "dir.zip.d/OUT.tar.ZST"
         );
     }
 
