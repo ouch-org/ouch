@@ -754,6 +754,59 @@ fn symlink_treatment_inside_nested_dirs_with_follow_symlinks_flag() {
     }
 }
 
+/// 7z cannot store symlinks, so a link to a directory must not turn into an empty directory
+#[cfg(unix)]
+#[test]
+fn directory_symlinks_in_7z_are_skipped_unless_followed() {
+    use fs::os::unix::fs::symlink;
+
+    let (_tempdir, dir) = testdir().unwrap();
+    let input = dir.join("input");
+    let outside = dir.join("outside");
+    fs::create_dir_all(input.join("real")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(input.join("real/file"), "inside").unwrap();
+    fs::write(outside.join("file"), "outside").unwrap();
+    symlink("real", input.join("link_inside")).unwrap();
+    symlink(&outside, input.join("link_outside")).unwrap();
+    symlink("real/file", input.join("link_file")).unwrap();
+    symlink("input", dir.join("link_input")).unwrap();
+
+    // A link given as an argument is always followed, the links below it are not
+    for (name, follow) in [("input", false), ("link_input", false), ("input", true)] {
+        eprintln!("name = {name}, follow = {follow}");
+        let archive = dir.join(format!("{name}_{follow}.7z"));
+        let output = dir.join(format!("{name}_{follow}"));
+
+        let mut cmd = crate::utils::cargo_bin();
+        cmd.arg("compress").arg(dir.join(name)).arg(&archive);
+        if follow {
+            // follow-symlinks is rejected under the sandbox so keep it off here.
+            cmd.env("OUCH_NO_SANDBOX", "1").arg("--follow-symlinks");
+        }
+        let assert = cmd.assert().success();
+        let stderr = String::from_utf8_lossy(&assert.get_output().stderr).into_owned();
+
+        ouch!("decompress", &archive, "--dir", &output);
+        let output = output.join(name);
+
+        assert_eq!(fs::read_to_string(output.join("real/file")).unwrap(), "inside");
+        assert_eq!(fs::read_to_string(output.join("link_file")).unwrap(), "inside");
+
+        for (link, contents) in [("link_inside", "inside"), ("link_outside", "outside")] {
+            if follow {
+                assert_eq!(fs::read_to_string(output.join(link).join("file")).unwrap(), contents);
+            } else {
+                assert!(!output.join(link).exists(), "{link} was stored as an empty directory");
+            }
+            let warned = stderr.lines().any(|line| {
+                line.contains("skipping symlink") && line.contains(link) && line.contains("--follow-symlinks")
+            });
+            assert_eq!(warned, !follow, "unexpected warnings for {link}: {stderr}");
+        }
+    }
+}
+
 #[test]
 fn no_git_folder_after_decompression_with_gitignore_flag_active() {
     use std::process::Command;
