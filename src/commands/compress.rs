@@ -121,7 +121,12 @@ pub fn compress_files(
                     bzip3::write::Bz3Encoder::new(encoder, bzip3::BlockSize::DEFAULT),
                 )
             }
-            Lz4 => Box::new(lz4_flex::frame::FrameEncoder::new(encoder).auto_finish()),
+            Lz4 => {
+                // lz4_flex picks the block size from the first write, keep the 64 KiB blocks ouch always wrote
+                use lz4_flex::frame::{BlockSize, FrameEncoder, FrameInfo};
+                let frame_info = FrameInfo::new().block_size(BlockSize::Max64KB);
+                Box::new(FrameEncoder::with_frame_info(frame_info, encoder).auto_finish())
+            }
             Lzma => {
                 let options = level.map_or_else(Default::default, |l| {
                     lzma_rust2::LzmaOptions::with_preset(l.clamp(0, 9) as u32)
