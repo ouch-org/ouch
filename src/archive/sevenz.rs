@@ -1,7 +1,7 @@
 //! SevenZip archive format compress function
 
 use std::{
-    io::{ErrorKind, Read, Seek, Write},
+    io::{BufWriter, ErrorKind, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
@@ -94,7 +94,7 @@ where
                 };
 
                 #[cfg(unix)]
-                let mut file = {
+                let file = {
                     use fs_err::os::unix::fs::OpenOptionsExt;
 
                     use crate::utils::sanitize_archive_mode;
@@ -108,13 +108,17 @@ where
                         .open(&dest)?
                 };
                 #[cfg(not(unix))]
-                let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&dest)?;
-                copy_limited_decompression_shared(reader, &mut file, &mut remaining, &mut buffer)?;
+                let file = fs::OpenOptions::new().write(true).create_new(true).open(&dest)?;
+                // Some 7z coders like AES hand out a few hundred bytes per read, the BufWriter joins them
+                let mut writer = BufWriter::new(file);
+                copy_limited_decompression_shared(reader, &mut writer, &mut remaining, &mut buffer)?;
+                // Write the tail now, a write after the times are set would move the mtime
+                writer.flush()?;
 
                 use filetime_creation as ft;
                 // Surface mtime-set failures as warnings so users know timestamps weren't preserved
                 if let Err(e) = ft::set_file_handle_times(
-                    file.file(),
+                    writer.get_ref().file(),
                     // A time the archive does not store is left unchanged
                     entry
                         .has_access_date
