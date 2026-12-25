@@ -732,6 +732,56 @@ pub fn warn_skipping_special_file(path: &Path) {
 mod tests {
     use super::*;
 
+    /// Returns at most `step` bytes per call and fails every other call with Interrupted
+    struct ChoppyReader<'a> {
+        data: &'a [u8],
+        step: usize,
+        interrupt: bool,
+    }
+
+    impl Read for ChoppyReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.interrupt = !self.interrupt;
+            if self.interrupt {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let len = self.data.len().min(self.step).min(buf.len());
+            buf[..len].copy_from_slice(&self.data[..len]);
+            self.data = &self.data[len..];
+            Ok(len)
+        }
+    }
+
+    #[test]
+    fn copy_with_buffer_copies_everything_and_retries_interrupted_reads() {
+        let data: Vec<u8> = (0..1_000_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        for step in [1, 4096, COPY_BUFFER_SIZE + 1] {
+            let mut reader = ChoppyReader {
+                data: &data,
+                step,
+                interrupt: false,
+            };
+            let mut output = Vec::new();
+            let copied = copy_with_buffer(&mut reader, &mut output, &mut copy_buffer()).unwrap();
+            assert_eq!(copied, data.len() as u64);
+            assert_eq!(output, data);
+        }
+    }
+
+    #[test]
+    fn copy_limited_decompression_shared_keeps_the_limit_across_entries() {
+        let mut remaining = 10;
+        let mut buffer = copy_buffer();
+        let mut output = Vec::new();
+        let copied = copy_limited_decompression_shared(&b"123456"[..], &mut output, &mut remaining, &mut buffer);
+        assert_eq!(copied.unwrap(), 6);
+        assert_eq!(remaining, 4);
+        let copied = copy_limited_decompression_shared(&b"123456"[..], &mut output, &mut remaining, &mut buffer);
+        assert_eq!(copied.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(remaining, 0);
+        assert_eq!(output, b"1234561234");
+    }
+
     #[test]
     fn is_path_stdin_recognizes_dash() {
         assert!(is_path_stdin(Path::new("-")));
