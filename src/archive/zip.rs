@@ -204,7 +204,6 @@ where
 {
     let mut writer = zip::ZipWriter::new(writer);
     let output_handle = Handle::from_path(output_path);
-    let mut buffer = crate::utils::copy_buffer();
 
     // always use ZIP64 to allow compression of files larger than 4GB
     // the format is widely supported and the 20B cost is negligible
@@ -290,7 +289,7 @@ where
                     let last_modified_time = options.last_modified_time(get_last_modified_time(&metadata));
 
                     writer.start_file(entry_name, encrypted(last_modified_time))?;
-                    crate::utils::copy_with_buffer(&mut file, &mut writer, &mut buffer)?;
+                    io::copy(&mut file, &mut writer)?;
                 }
                 FileType::Directory => {
                     let options = default_options.last_modified_time(get_last_modified_time(&metadata));
