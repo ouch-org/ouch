@@ -14,7 +14,7 @@ use fs_err as fs;
 use crate::{
     QuestionAction, QuestionPolicy, Result,
     error::FinalError,
-    extension::{Extension, build_archive_file_suggestion},
+    extension::Extension,
     info_accessible,
     utils::{
         FileVisibilityPolicy, NoQuotePathFmt, PathFmt, append_ascii_suffix_to_os_str, canonicalize,
@@ -314,23 +314,22 @@ pub fn check_invalid_compression_with_non_archive_format(
         "You are trying to compress a folder."
     };
 
+    // The extensions that ouch read from the output name
+    let extensions: String = formats.iter().map(|format| format!(".{format}")).collect();
+
     let (from_hint, to_hint) = if let Some(formats) = formats_from_flag {
         (
             format!("From: --format {formats}"),
             format!("To:   --format tar.{formats}"),
         )
-    } else if let Some(suggested_output_path) = build_archive_file_suggestion(output_path, ".tar") {
-        // This piece of code creates a suggestion for compressing multiple files
-        // It says:
-        // Change from file.bz.xz
-        // To          file.tar.bz.xz
+    } else if let Some(name) = output_path.to_string_lossy().strip_suffix(&extensions) {
+        // Suggest file.tar.bz.xz for file.bz.xz
         (
             format!("From: {}", PathFmt(output_path)),
-            format!("To:   \"{suggested_output_path}\""),
+            format!("To:   \"{name}.tar{extensions}\""),
         )
     } else {
-        // Could not build a suggestion (output path has no recognized compression extension)
-        // Fall back to generic hints
+        // The path ends with a slash after the extensions
         (
             format!("From: {}", PathFmt(output_path)),
             "To:   insert an archive format like '.tar.', '.zip.' or '.7z.' before the compression extension"

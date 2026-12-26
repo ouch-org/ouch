@@ -78,6 +78,12 @@ where
                 };
 
                 info!("extracted ({}) {}", BytesFmt(entry.size()), PathFmt(&dest));
+                if unix_mode(entry).is_some_and(|mode| mode & 0o170000 == 0o120000) {
+                    warning!(
+                        "extracting symlink {} as a text file: ouch cannot restore symlinks from 7z",
+                        PathFmt(&dest)
+                    );
+                }
 
                 if let Err(err) = dirs.create(dest.parent().unwrap_or(output_path), None, None) {
                     conflict_error = Some(err);
@@ -243,6 +249,20 @@ where
             // special files out before anything opens the path
             if !metadata.is_file() && !metadata.is_dir() {
                 warn_skipping_special_file(path);
+                continue;
+            }
+
+            // The walker only descends into a symlink given as an argument, any other would become an
+            // empty directory
+            if metadata.is_dir()
+                && entry.depth() > 0
+                && entry.path_is_symlink()
+                && !file_visibility_policy.follow_symlinks
+            {
+                warning!(
+                    "skipping symlink {}: ouch cannot store symlinks to directories in 7z, use --follow-symlinks to store the contents",
+                    PathFmt(path)
+                );
                 continue;
             }
 

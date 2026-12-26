@@ -83,7 +83,7 @@ pub enum Subcommand {
         #[arg(long, group = "compression-level")]
         slow: bool,
 
-        /// Read from target files instead of from symlinks (relevant for `tar` and `zip`)
+        /// Read from target files instead of from symlinks (relevant for `tar`, `zip` and `7z`)
         #[arg(long, short = 'S')]
         follow_symlinks: bool,
 
