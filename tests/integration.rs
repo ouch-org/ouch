@@ -2065,6 +2065,66 @@ fn decompress_concatenated_lz4_frames() {
     });
 }
 
+/// Lzip compression cuts the input into members of twice the dictionary size that several
+/// threads compress at once (issue #892). The file must not depend on the number of threads,
+/// and input that fits in one member must give the same bytes as the single-threaded writer.
+#[test]
+fn lzip_compresses_in_members_independent_of_thread_count() {
+    use lzma_rust2::{LzipOptions, LzipWriter};
+
+    let (_tempdir, dir) = testdir().unwrap();
+
+    // Uncompressed size of each member from the 20 byte trailers, read from the end of the file
+    fn member_data_sizes(file: &[u8]) -> Vec<u64> {
+        let mut sizes = Vec::new();
+        let mut end = file.len();
+        while end > 0 {
+            let member_size = u64::from_le_bytes(file[end - 8..end].try_into().unwrap());
+            let data_size = u64::from_le_bytes(file[end - 16..end - 8].try_into().unwrap());
+            assert!(member_size >= 20 && member_size <= end as u64, "bad member size");
+            sizes.push(data_size);
+            end -= member_size as usize;
+        }
+        sizes.reverse();
+        sizes
+    }
+
+    // Level 0 has a 256 KiB dictionary, so members hold 512 KiB of input
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut content = Vec::with_capacity(3 << 20);
+    while content.len() < 3 << 20 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        writeln!(content, "line {} {:x}", content.len(), state >> 24).unwrap();
+    }
+    let input = dir.join("input");
+    fs::write(&input, &content).unwrap();
+
+    let mut files = Vec::new();
+    for threads in ["1", "3"] {
+        let archive = dir.join(format!("input-{threads}.lz"));
+        ouch!("-A", "-c", threads, "c", "--level=0", &input, &archive);
+        files.push(fs::read(&archive).unwrap());
+
+        let out = dir.join(format!("out-{threads}"));
+        ouch!("-A", "d", &archive, "-d", &out);
+        assert_eq!(fs::read(out.join(format!("input-{threads}"))).unwrap(), content);
+    }
+    assert_eq!(files[0], files[1], "the thread count changed the compressed file");
+    let expected: Vec<u64> = content.chunks(512 << 10).map(|chunk| chunk.len() as u64).collect();
+    assert_eq!(member_data_sizes(&files[0]), expected);
+
+    // An input that fits in one member gives the bytes of the single-threaded writer
+    let small = dir.join("small");
+    fs::write(&small, &content[..100_000]).unwrap();
+    let small_archive = dir.join("small.lz");
+    ouch!("-A", "c", "--level=0", &small, &small_archive);
+    let mut writer = LzipWriter::new(Vec::new(), LzipOptions::with_preset(0));
+    writer.write_all(&content[..100_000]).unwrap();
+    assert_eq!(fs::read(&small_archive).unwrap(), writer.finish().unwrap());
+}
+
 /// Files in the legacy lz4 frame format (`lz4 -l`, used for Linux kernel images) must be
 /// detected from their signature (issue #1104)
 #[test]
