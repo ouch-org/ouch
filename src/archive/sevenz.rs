@@ -37,6 +37,7 @@ where
     let mut conflict_error = None;
     // The limit counts the output of all entries together
     let mut remaining = max_decompressed_bytes();
+    let mut buffer = crate::utils::copy_buffer();
     let mut dirs = CreatedDirs::new(output_path);
 
     let entry_extract_fn =
@@ -108,8 +109,11 @@ where
                 };
                 #[cfg(not(unix))]
                 let file = fs::OpenOptions::new().write(true).create_new(true).open(&dest)?;
+                // Some 7z coders like AES hand out a few hundred bytes per read, the BufWriter joins them
                 let mut writer = BufWriter::new(file);
-                copy_limited_decompression_shared(reader, &mut writer, &mut remaining)?;
+                copy_limited_decompression_shared(reader, &mut writer, &mut remaining, &mut buffer)?;
+                // Write the tail now, a write after the times are set would move the mtime
+                writer.flush()?;
 
                 use filetime_creation as ft;
                 // Surface mtime-set failures as warnings so users know timestamps weren't preserved

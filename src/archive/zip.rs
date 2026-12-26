@@ -44,6 +44,7 @@ where
     let mut archive = ZipArchive::new(reader)?;
     // The limit counts the output of all entries together
     let mut remaining = max_decompressed_bytes();
+    let mut buffer = crate::utils::copy_buffer();
     let mut dirs = CreatedDirs::new(output_folder);
 
     for idx in 0..archive.len() {
@@ -126,7 +127,7 @@ where
                     #[cfg(not(unix))]
                     let mut output_file = fs::OpenOptions::new().write(true).create_new(true).open(file_path)?;
                     {
-                        copy_limited_decompression_shared(&mut file, &mut output_file, &mut remaining)?;
+                        copy_limited_decompression_shared(&mut file, &mut output_file, &mut remaining, &mut buffer)?;
                     }
                     set_last_modified_time(&file, &output_file)?;
                     #[cfg(unix)]

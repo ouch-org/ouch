@@ -2094,6 +2094,22 @@ fn decompress_lz4_legacy_frame_without_extension() {
     assert_eq!(fs::read(output_dir.join("kernel-output")).unwrap(), original_content);
 }
 
+/// lz4_flex picks the frame's block size from the size of the first write, so ouch pins it:
+/// the file must not change with the size of the reads that feed the encoder
+#[test]
+fn lz4_frames_keep_64_kib_blocks() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let input = dir.join("input");
+    fs::write(&input, "lz4 block size\n".repeat(100_000)).unwrap();
+    let archive = dir.join("input.lz4");
+    ouch!("-A", "c", &input, &archive);
+
+    let compressed = fs::read(&archive).unwrap();
+    assert_eq!(compressed[..4], [0x04_u8, 0x22, 0x4d, 0x18], "lz4 frame magic");
+    // The BD byte after the FLG byte holds the block size id in bits 4-6, 4 means 64 KiB
+    assert_eq!((compressed[5] >> 4) & 0b111, 4, "block size id");
+}
+
 /// Zip entries whose stored mode lacks Unix file-type bits must fall back to default permissions.
 #[test]
 fn missing_file_type_unix_permissions() {

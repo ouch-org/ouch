@@ -15,7 +15,7 @@ use crate::{
     extension::{CompressionFormat::*, Extension, split_first_compression_format},
     info_accessible,
     utils::{
-        BytesFmt, FileVisibilityPolicy, file_size,
+        BytesFmt, FileVisibilityPolicy, copy_buffer, copy_with_buffer, file_size,
         io::lock_and_flush_output_stdio,
         threads::{logical_thread_count, physical_thread_count},
         user_wants_to_continue,
@@ -121,7 +121,12 @@ pub fn compress_files(
                     bzip3::write::Bz3Encoder::new(encoder, bzip3::BlockSize::DEFAULT),
                 )
             }
-            Lz4 => Box::new(lz4_flex::frame::FrameEncoder::new(encoder).auto_finish()),
+            Lz4 => {
+                // lz4_flex picks the block size from the first write, keep the 64 KiB blocks ouch always wrote
+                use lz4_flex::frame::{BlockSize, FrameEncoder, FrameInfo};
+                let frame_info = FrameInfo::new().block_size(BlockSize::Max64KB);
+                Box::new(FrameEncoder::with_frame_info(frame_info, encoder).auto_finish())
+            }
             Lzma => {
                 let options = level.map_or_else(Default::default, |l| {
                     lzma_rust2::LzmaOptions::with_preset(l.clamp(0, 9) as u32)
@@ -186,7 +191,7 @@ pub fn compress_files(
         Gzip | Bzip | Bzip3 | Lz4 | Lzma | Xz | Lzip | Snappy | Zstd | Brotli => {
             writer = chain_writer_encoder(&first_format, writer)?;
             let mut reader = fs::File::open(&files[0])?;
-            io::copy(&mut reader, &mut writer)?;
+            copy_with_buffer(&mut reader, &mut writer, &mut copy_buffer())?;
             info_accessible!("Input file size: {}", BytesFmt(file_size(&files[0])?));
         }
         Tar => {
