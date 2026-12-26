@@ -246,6 +246,20 @@ where
                 continue;
             }
 
+            // The walker only descends into a symlink given as an argument, any other would become an
+            // empty directory
+            if metadata.is_dir()
+                && entry.depth() > 0
+                && entry.path_is_symlink()
+                && !file_visibility_policy.follow_symlinks
+            {
+                warning!(
+                    "skipping symlink {}: 7z cannot store symlinks to directories, use --follow-symlinks to store the contents",
+                    PathFmt(path)
+                );
+                continue;
+            }
+
             // Avoid compressing the output file into itself
             if let Ok(handle) = output_handle.as_ref()
                 && is_same_file_as_output(path, handle)
