@@ -13,9 +13,7 @@ use fs_err as fs;
 use same_file::Handle;
 
 use crate::{
-    QuestionPolicy, Result, UMASK,
-    error::FinalError,
-    info,
+    QuestionPolicy, Result, UMASK, info,
     list::{FileInArchive, ListFileType},
     utils::{
         self, BytesFmt, CreatedDirs, FileType, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, canonicalize,
@@ -267,6 +265,8 @@ where
 
             info!("Compressing {}", PathFmt(&path));
 
+            let entry_error = |err| super::entry_error(&path, output_path, err);
+
             // Treat unix hardlinks (ignore directory, since user-created directory hard links are
             // not a thing)
             //
@@ -283,10 +283,9 @@ where
                         header.set_entry_type(tar::EntryType::Link);
                         header.set_size(0);
 
-                        builder.append_link(&mut header, &path, target_path).map_err(|err| {
-                            FinalError::with_title("Could not create archive")
-                                .detail(format!("Error appending hard link {}: {err}", PathFmt(&path)))
-                        })?;
+                        builder
+                            .append_link(&mut header, &path, target_path)
+                            .map_err(entry_error)?;
                         continue; // skip handling this file
                     }
                     None => {
@@ -300,14 +299,10 @@ where
             match file_type {
                 FileType::Regular => {
                     let mut file = fs::File::open(&path)?;
-                    append_regular_file(&mut builder, &path, file.file_mut()).map_err(|err| {
-                        FinalError::with_title("Could not create archive")
-                            .detail("Unexpected error while trying to read file")
-                            .detail(format!("Error: {err}"))
-                    })?;
+                    append_regular_file(&mut builder, &path, file.file_mut()).map_err(entry_error)?;
                 }
                 FileType::Directory => {
-                    builder.append_dir(&path, &path)?;
+                    builder.append_dir(&path, &path).map_err(entry_error)?;
                 }
                 FileType::Symlink => {
                     let target_path = path.read_link()?;
@@ -315,11 +310,9 @@ where
                     let mut header = tar::Header::new_gnu();
                     header.set_metadata_in_mode(&metadata, tar::HeaderMode::Complete);
 
-                    builder.append_link(&mut header, &path, &target_path).map_err(|err| {
-                        FinalError::with_title("Could not create archive")
-                            .detail("Unexpected error while trying to read link")
-                            .detail(format!("Error: {err}"))
-                    })?;
+                    builder
+                        .append_link(&mut header, &path, &target_path)
+                        .map_err(entry_error)?;
                 }
             }
         }
