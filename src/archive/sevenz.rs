@@ -254,7 +254,7 @@ where
                 && !file_visibility_policy.follow_symlinks
             {
                 warning!(
-                    "skipping symlink {}: 7z cannot store symlinks to directories, use --follow-symlinks to store the contents",
+                    "skipping symlink {}: ouch cannot store symlinks to directories in 7z, use --follow-symlinks to store the contents",
                     PathFmt(path)
                 );
                 continue;
