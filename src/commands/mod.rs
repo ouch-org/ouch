@@ -233,7 +233,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             files,
             output_dir,
             here,
-            remove,
+            mut remove,
             password,
         } => {
             let password = password_bytes(password.as_deref())?;
@@ -312,12 +312,13 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 INITIAL_CURRENT_DIR.clone()
             };
 
-            // With --format the outputs keep the names of the inputs unless an input is in the output folder
-            if with_format && !files.iter().any(|path| path.parent() == Some(&output_dir)) {
-                files_output_paths = files
-                    .iter()
-                    .filter_map(|path| path.file_name().map(Into::into))
-                    .collect();
+            // With --format an output keeps the name of its input unless the input is in the output folder
+            if with_format {
+                for (path, output_path) in files.iter().zip(&mut files_output_paths) {
+                    if path.parent() != Some(&output_dir) {
+                        *output_path = path.file_name().unwrap_or_default().into();
+                    }
+                }
             }
 
             // Per-input output paths for single-file outputs and archive wrapper dirs.
@@ -348,6 +349,23 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                     question_policy,
                     &mut claimed_targets,
                 )?);
+            }
+
+            let mut dirs = std::collections::HashSet::new();
+            let shared_dir = prepared
+                .iter()
+                .any(|p| matches!(p, PreparedTarget::Target { dir, .. } if !dirs.insert(dir)));
+            let has_archive = prepared
+                .iter()
+                .any(|p| matches!(p, PreparedTarget::Target { file_name: None, .. }));
+            let archives_share_dir = shared_dir && has_archive;
+
+            // With --yes an input can replace files of an earlier input that is already removed
+            if remove && archives_share_dir && question_policy == QuestionPolicy::AlwaysYes {
+                warning!(
+                    "Ignored --remove because --yes lets archives in the same output folder replace each other's files, use --no instead"
+                );
+                remove = false;
             }
 
             // Read on inputs and read-write on each output directory.
@@ -430,14 +448,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 .map_err(|e| FinalError::with_title("Failed to initialize thread pool").detail(e.to_string()))?;
 
             // inputs that share an output folder with an archive run one at a time to let their conflict checks see each other
-            let mut dirs = std::collections::HashSet::new();
-            let shared_dir = prepared
-                .iter()
-                .any(|p| matches!(p, PreparedTarget::Target { dir, .. } if !dirs.insert(dir)));
-            let has_archive = prepared
-                .iter()
-                .any(|p| matches!(p, PreparedTarget::Target { file_name: None, .. }));
-            let min_len = if shared_dir && has_archive { usize::MAX } else { 1 };
+            let min_len = if archives_share_dir { usize::MAX } else { 1 };
 
             pool.install(move || {
                 files

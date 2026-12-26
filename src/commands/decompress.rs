@@ -276,12 +276,23 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
                 let mut reader = LimitedReader::new(create_decoder_up_to_first_extension()?);
                 let files_unpacked =
                     crate::archive::tar::unpack_archive(&mut reader, output_dir, options.question_policy)?;
-                // These formats check their data at the end of the stream which comes after the end of the tar
-                if extensions
-                    .iter()
-                    .any(|format| matches!(format, Gzip | Bzip | Lz4 | Xz | Lzip | Zstd))
+                // These formats check their data at the end of the stream and --remove must not delete a second tar
+                if options.remove
+                    || extensions
+                        .iter()
+                        .any(|format| matches!(format, Gzip | Bzip | Lz4 | Xz | Lzip | Zstd))
                 {
-                    io::copy(&mut reader, &mut io::sink())?;
+                    let mut data_left = false;
+                    for byte in BufReader::new(reader).bytes() {
+                        data_left |= byte? != 0;
+                    }
+                    if data_left {
+                        warning!(
+                            "Did not extract the data after the end of the tar in {}",
+                            PathFmt(options.input_file_path)
+                        );
+                        crate::utils::mark_entry_unextracted();
+                    }
                 }
                 Ok(files_unpacked)
             },

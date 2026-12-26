@@ -141,6 +141,10 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
             tar::EntryType::XGlobalHeader => continue,
             // Devices, fifos and other types are not extracted and exist only in the archive
             _ => {
+                warning!(
+                    "Skipped {} because fifos, devices and other special entries are not supported",
+                    PathFmt(&entry.path()?)
+                );
                 crate::utils::mark_entry_unextracted();
                 continue;
             }

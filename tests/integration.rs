@@ -3034,6 +3034,30 @@ fn remove_keeps_archive_with_unsafe_entries() {
     assert!(dir.join("out/safe").exists());
 }
 
+// --remove keeps joined tars because only the first one is extracted
+#[test]
+fn remove_keeps_joined_tars() {
+    for format in ["tar", "tar.gz"] {
+        let (_tempdir, dir) = testdir().unwrap();
+        let mut joined = Vec::new();
+        for name in ["a", "b"] {
+            fs::write(dir.join(name), name).unwrap();
+            let archive = dir.join(format!("{name}.{format}"));
+            ouch!("c", dir.join(name), &archive);
+            joined.extend(fs::read(archive).unwrap());
+        }
+        let joined_tars = dir.join(format!("joined.{format}"));
+        fs::write(&joined_tars, joined).unwrap();
+        ouch!("d", "--remove", &joined_tars, "--dir", dir.join("out"));
+        assert!(joined_tars.exists(), "{format}");
+
+        // A single tar has only zeros after its end
+        let single_tar = dir.join(format!("a.{format}"));
+        ouch!("d", "--remove", &single_tar, "--dir", dir.join("out"));
+        assert!(!single_tar.exists(), "{format}");
+    }
+}
+
 // --remove keeps a tar with a fifo
 #[test]
 fn remove_handles_special_tar_entries() {
@@ -3052,12 +3076,14 @@ fn remove_handles_special_tar_entries() {
             .unwrap();
         fs::write(dir.join(name), builder.into_inner().unwrap()).unwrap();
 
-        crate::utils::cargo_bin()
+        let output = crate::utils::cargo_bin()
             .args(["decompress", name, "--here", "--remove"])
             .current_dir(dir)
-            .assert()
-            .success();
+            .unwrap();
         assert_eq!(kept, dir.join(name).exists(), "{name}");
+        // A skipped entry is reported
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(kept, stderr.contains("Skipped"), "{name}: {stderr}");
     }
 }
 
@@ -3267,6 +3293,28 @@ fn decompress_archives_into_one_folder_keep_each_other() {
     }
 }
 
+/// --remove is ignored when --yes lets archives in one folder replace each other's files.
+#[test]
+fn remove_with_yes_keeps_archives_in_one_folder() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let archives = ["a.tar", "b.zip"].map(|name| dir.join(name));
+    fs::write(dir.join("x"), "").unwrap();
+    for archive in &archives {
+        ouch!("c", dir.join("x"), archive);
+    }
+
+    ouch!("d", "--remove", &archives[0], &archives[1], "--dir", dir.join("out"));
+    assert!(archives.iter().all(|archive| archive.exists()));
+
+    // Without --dir every archive gets its own folder
+    crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["--yes", "decompress", "--remove", "a.tar", "b.zip"])
+        .assert()
+        .success();
+    assert!(!archives.iter().any(|archive| archive.exists()));
+}
+
 /// Decompressing with --format into the input folder keeps the input.
 #[test]
 fn decompress_with_format_keeps_input() {
@@ -3285,9 +3333,13 @@ fn decompress_with_format_keeps_input() {
     assert_eq!(before, fs::read(dir.join("x")).unwrap());
     assert_eq!("content", fs::read_to_string(dir.join("x-output")).unwrap());
 
-    // In another folder the output keeps the name of the input
-    ouch!("d", "--format", "gz", dir.join("x"), "--dir", dir.join("output"));
-    assert_eq!("content", fs::read_to_string(dir.join("output/x")).unwrap());
+    // In another folder the output keeps the name of the input wherever the other inputs are
+    let (output, other) = (dir.join("output"), dir.join("output/other"));
+    fs::create_dir(&output).unwrap();
+    fs::write(&other, before).unwrap();
+    ouch!("d", "--format", "gz", dir.join("x"), &other, "--dir", &output);
+    assert_eq!("content", fs::read_to_string(output.join("x")).unwrap());
+    assert_eq!("content", fs::read_to_string(output.join("other-output")).unwrap());
 }
 
 /// With --yes an old output is only replaced when its own input is decompressed.
