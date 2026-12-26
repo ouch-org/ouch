@@ -66,8 +66,15 @@ fn read_grant() -> BitFlags<AccessFs> {
     AccessFs::from_read(REQUIRED_ABI) & !AccessFs::Execute
 }
 
-// The time zone files are read after the sandbox starts to convert zip times to local time
-const SYSTEM_READ_PATHS: &[&str] = &["/etc/localtime", "/usr/share/zoneinfo"];
+// Read permissions to convert zip times to local time and to count the usable CPUs
+const SYSTEM_READ_PATHS: &[&str] = &[
+    "/etc/localtime",
+    "/usr/share/zoneinfo",
+    "/proc/cpuinfo",
+    "/proc/self/cgroup",
+    "/proc/self/mountinfo",
+    "/sys/fs/cgroup",
+];
 
 fn install(policy: &SandboxPolicy) -> Result<(), RulesetError> {
     let ruleset = base_ruleset()?;
