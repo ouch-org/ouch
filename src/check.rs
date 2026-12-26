@@ -3,9 +3,13 @@
 #![warn(missing_docs)]
 
 use std::{
+    collections::{HashMap, HashSet},
     ffi::OsString,
+    io::{self, BufReader, Read},
     path::{Path, PathBuf},
 };
+
+use fs_err as fs;
 
 use crate::{
     QuestionAction, QuestionPolicy, Result,
@@ -13,8 +17,8 @@ use crate::{
     extension::Extension,
     info_accessible,
     utils::{
-        NoQuotePathFmt, PathFmt, append_ascii_suffix_to_os_str, pretty_format_list_of_paths, try_infer_format,
-        user_wants_to_continue,
+        FileVisibilityPolicy, NoQuotePathFmt, PathFmt, append_ascii_suffix_to_os_str, canonicalize,
+        pretty_format_list_of_paths, try_infer_format, user_wants_to_continue,
     },
     warning,
 };
@@ -221,6 +225,67 @@ pub fn check_first_format_when_compressing<'a>(formats: &'a [Extension], output_
             ))
             .into()
     })
+}
+
+/// Refuse different files that would replace each other when the archive is unpacked.
+pub fn check_files_with_same_name(files: &[PathBuf], output_path: &Path, policy: &FileVisibilityPolicy) -> Result<()> {
+    // An archive stores each input under its last name
+    let mut last_names = HashSet::new();
+    if files.iter().all(|file| last_names.insert(file.file_name())) {
+        return Ok(());
+    }
+
+    let mut stored = HashMap::new();
+    for file in files {
+        let parent = file.parent().unwrap_or(file);
+        let paths = policy.workaround_build_walker_or_broken_link_path(file, file.as_os_str());
+        for path in paths.flatten() {
+            let name = path.strip_prefix(parent).unwrap_or(&path).to_path_buf();
+            if let Some(other) = stored.insert(name, path.clone())
+                && !can_be_merged(&other, &path)?
+            {
+                return Err(
+                    FinalError::with_title(format!("Cannot compress to {}", PathFmt(output_path)))
+                        .detail(format!(
+                            "{} and {} would get the same name in the archive",
+                            PathFmt(&other),
+                            PathFmt(&path)
+                        ))
+                        .hint("Rename one of them or compress them separately")
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Folders and equal files can be merged without a loss.
+fn can_be_merged(a: &Path, b: &Path) -> Result<bool> {
+    let (a_meta, b_meta) = (fs::symlink_metadata(a)?, fs::symlink_metadata(b)?);
+    if !a_meta.is_file() || !b_meta.is_file() {
+        return Ok(a_meta.is_dir() && b_meta.is_dir());
+    }
+    let bytes = |path| fs::File::open(path).map(|file| BufReader::new(file).bytes().map_while(io::Result::ok));
+    Ok(bytes(a)?.eq(bytes(b)?))
+}
+
+/// Check that all files and folders can be read before the old archive is removed.
+pub fn check_inputs_can_be_read(files: &[PathBuf], old_archive: &Path, policy: &FileVisibilityPolicy) -> Result<()> {
+    // A broken link holds no old data
+    let Ok(old_archive) = canonicalize(old_archive) else {
+        return Ok(());
+    };
+    for file in files {
+        for path in policy.workaround_build_walker_or_broken_link_path(file, file.as_os_str()) {
+            let path = path?;
+            // The old archive is never packed and a link can be stored without its target
+            if path.is_file() && !path.is_symlink() && path != old_archive {
+                fs::File::open(path)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Check if compression is invalid because an archive format is necessary.

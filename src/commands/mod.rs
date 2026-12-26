@@ -8,6 +8,7 @@ use std::{ffi::OsStr, path::PathBuf};
 
 use bstr::ByteSlice;
 use decompress::{DecompressOptions, PreparedTarget, prepare_decompress_target};
+use indexmap::IndexSet;
 use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use utils::colors;
 
@@ -117,6 +118,10 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 formats_from_flag.as_deref(),
             )?;
 
+            // An input given twice is packed once
+            let files: Vec<PathBuf> = IndexSet::<PathBuf>::from_iter(files).into_iter().collect();
+            check::check_files_with_same_name(&files, &output_path, &file_visibility_policy)?;
+
             let output_is_input = output_path
                 .canonicalize()
                 .is_ok_and(|out| files.iter().any(|f| f.canonicalize().is_ok_and(|f| f == out)));
@@ -154,6 +159,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 &output_path,
                 question_policy,
                 QuestionAction::Compression,
+                || check::check_inputs_can_be_read(&files, &output_path, &file_visibility_policy),
             )? {
                 Some(writer) => writer,
                 None => return Ok(()),
@@ -227,7 +233,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             files,
             output_dir,
             here,
-            remove,
+            mut remove,
             password,
         } => {
             let password = password_bytes(password.as_deref())?;
@@ -241,6 +247,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             let mut files_output_paths: Vec<_> = vec![];
             let mut files_extensions: Vec<Vec<_>> = vec![];
 
+            let with_format = args.format.is_some();
             if let Some(format) = args.format {
                 let format = parse_format_flag(&format)?;
                 for path in files.iter() {
@@ -248,7 +255,12 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                     let file_name = path.file_name().ok_or_else(|| Error::Custom {
                         reason: FinalError::with_title(format!("{} does not have a file name", PathFmt(path))),
                     })?;
-                    files_output_paths.push(file_name.into());
+                    let output_name = if is_path_stdin(path) {
+                        file_name.to_owned()
+                    } else {
+                        extension::output_name_for_format(file_name, &format)
+                    };
+                    files_output_paths.push(output_name.into());
                     files_extensions.push(format.clone());
                 }
             } else {
@@ -300,6 +312,15 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 INITIAL_CURRENT_DIR.clone()
             };
 
+            // With --format an output keeps the name of its input unless the input is in the output folder
+            if with_format {
+                for (path, output_path) in files.iter().zip(&mut files_output_paths) {
+                    if path.parent() != Some(&output_dir) {
+                        *output_path = path.file_name().unwrap_or_default().into();
+                    }
+                }
+            }
+
             // Per-input output paths for single-file outputs and archive wrapper dirs.
             let output_file_paths: Vec<PathBuf> = files_output_paths
                 .iter()
@@ -311,6 +332,8 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                     }
                 })
                 .collect();
+
+            utils::set_input_files(&files);
 
             // Resolve conflicts and create output dirs before the sandbox applies.
             // claimed targets make duplicate basenames conflict instead of silently merging
@@ -326,6 +349,23 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                     question_policy,
                     &mut claimed_targets,
                 )?);
+            }
+
+            let mut dirs = std::collections::HashSet::new();
+            let shared_dir = prepared
+                .iter()
+                .any(|p| matches!(p, PreparedTarget::Target { dir, .. } if !dirs.insert(dir)));
+            let has_archive = prepared
+                .iter()
+                .any(|p| matches!(p, PreparedTarget::Target { file_name: None, .. }));
+            let archives_share_dir = shared_dir && has_archive;
+
+            // With --yes an input can replace files of an earlier input that is already removed
+            if remove && archives_share_dir && question_policy == QuestionPolicy::AlwaysYes {
+                warning!(
+                    "Ignored --remove because --yes lets archives in the same output folder replace each other's files, use --no instead"
+                );
+                remove = false;
             }
 
             // Read on inputs and read-write on each output directory.
@@ -407,9 +447,16 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 .build()
                 .map_err(|e| FinalError::with_title("Failed to initialize thread pool").detail(e.to_string()))?;
 
+            // inputs that share an output folder with an archive run one at a time to let their conflict checks see each other
+            let min_len = if archives_share_dir { usize::MAX } else { 1 };
+
             pool.install(move || {
-                files.par_iter().zip(files_extensions).zip(prepared).try_for_each(
-                    |((input_path, formats), prepared)| {
+                files
+                    .par_iter()
+                    .zip(files_extensions)
+                    .zip(prepared)
+                    .with_min_len(min_len)
+                    .try_for_each(|((input_path, formats), prepared)| {
                         decompress_file(DecompressOptions {
                             input_file_path: input_path,
                             formats,
@@ -431,8 +478,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                             },
                             other => other,
                         })
-                    },
-                )
+                    })
             })
         }
         Subcommand::List {
