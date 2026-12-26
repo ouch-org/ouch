@@ -268,6 +268,7 @@ where
             #[cfg(unix)]
             let mode = metadata.permissions().mode();
 
+            let entry_error = |err| super::entry_error(&path, output_path, err);
             let entry_name = path.to_str().ok_or_else(zip_non_utf8_error(&path))?;
             // ZIP format requires forward slashes as path separators, regardless of platform
             let entry_name = entry_name.replace(std::path::MAIN_SEPARATOR, "/");
@@ -287,15 +288,19 @@ where
                     // Updated last modified time
                     let last_modified_time = options.last_modified_time(get_last_modified_time(&metadata));
 
-                    writer.start_file(entry_name, encrypted(last_modified_time))?;
-                    io::copy(&mut file, &mut writer)?;
+                    writer
+                        .start_file(entry_name, encrypted(last_modified_time))
+                        .map_err(entry_error)?;
+                    io::copy(&mut file, &mut writer).map_err(|err| entry_error(err.into()))?;
                 }
                 FileType::Directory => {
                     let options = default_options.last_modified_time(get_last_modified_time(&metadata));
                     #[cfg(unix)]
                     let options = options.unix_permissions(mode);
                     // Directory entries have no data and get an invalid size when ZIP64 is forced on
-                    writer.add_directory(entry_name, options.large_file(false))?;
+                    writer
+                        .add_directory(entry_name, options.large_file(false))
+                        .map_err(entry_error)?;
                 }
                 FileType::Symlink => {
                     let target_path = path.read_link()?;
@@ -310,7 +315,9 @@ where
                     #[cfg(windows)]
                     let symlink_options = default_options.unix_permissions(0o120777);
 
-                    writer.add_symlink(entry_name, target_name, encrypted(symlink_options))?;
+                    writer
+                        .add_symlink(entry_name, target_name, encrypted(symlink_options))
+                        .map_err(entry_error)?;
                 }
             }
         }

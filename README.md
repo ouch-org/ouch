@@ -85,6 +85,8 @@ ouch compress file.txt file.txt.lz4.zst
 
 `ouch` detects the extensions of the **output file** to decide what formats to use.
 
+If writing a tar or zip entry fails, the error identifies the entry and the output archive.
+
 ## Listing
 
 ```sh
