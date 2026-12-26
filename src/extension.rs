@@ -298,8 +298,12 @@ pub fn flatten_compression_formats(extensions: &[Extension]) -> Vec<CompressionF
 /// E.g.: `build_suggestion("file.bz.xz", ".tar")` results in `Some("file.tar.bz.xz")`
 pub fn build_archive_file_suggestion(path: &Path, suggested_extension: &str) -> Option<String> {
     let path = path.to_string_lossy();
-    let mut rest = &*path;
-    let mut position_to_insert = 0;
+    // Only inspect the file name: a dotted directory name (e.g. `dir.gz.d/out.zst`)
+    // must not be mistaken for the output file's compression extension.
+    let file_name = Path::new(&*path).file_name()?.to_string_lossy();
+    let file_name_start = path.trim_end_matches(['/', '\\']).len() - file_name.len();
+    let mut rest = &path[file_name_start..];
+    let mut position_to_insert = file_name_start;
 
     // Walk through the path to find the first supported compression extension
     while let Some(pos) = rest.find('.') {
@@ -314,8 +318,12 @@ pub fn build_archive_file_suggestion(path: &Path, suggested_extension: &str) -> 
         };
 
         // If the extension we got is a supported extension, generate the suggestion
-        // at the position we found
-        if SUPPORTED_EXTENSIONS.contains(&maybe_extension) || SUPPORTED_ALIASES.contains(&maybe_extension) {
+        // at the position we found. Extension parsing is case-insensitive, so
+        // `OUT.GZ` must produce a suggestion just like `out.gz` does.
+        let maybe_extension = maybe_extension.to_ascii_lowercase();
+        if SUPPORTED_EXTENSIONS.contains(&maybe_extension.as_str())
+            || SUPPORTED_ALIASES.contains(&maybe_extension.as_str())
+        {
             let mut path = path.to_string();
             path.insert_str(position_to_insert - 1, suggested_extension);
 
@@ -426,6 +434,24 @@ mod tests {
         assert_eq!(
             build_archive_file_suggestion(Path::new("linux.pkg.info.zst"), ".tar").unwrap(),
             "linux.pkg.info.tar.zst"
+        );
+        // A dotted directory name is not the output file's extension
+        assert_eq!(
+            build_archive_file_suggestion(Path::new("dir.gz.d/out.zst"), ".tar").unwrap(),
+            "dir.gz.d/out.tar.zst"
+        );
+        assert_eq!(
+            build_archive_file_suggestion(Path::new("dir.gz.d/out.png"), ".tar"),
+            None
+        );
+        // Extension matching is case-insensitive, keeping the user's spelling
+        assert_eq!(
+            build_archive_file_suggestion(Path::new("OUT.GZ"), ".tar").unwrap(),
+            "OUT.tar.GZ"
+        );
+        assert_eq!(
+            build_archive_file_suggestion(Path::new("dir.gz.d/OUT.ZST"), ".tar").unwrap(),
+            "dir.gz.d/OUT.tar.ZST"
         );
     }
 
