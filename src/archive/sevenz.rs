@@ -78,6 +78,12 @@ where
                 };
 
                 info!("extracted ({}) {}", BytesFmt(entry.size()), PathFmt(&dest));
+                if unix_mode(entry).is_some_and(|mode| mode & 0o170000 == 0o120000) {
+                    warning!(
+                        "extracting symlink {} as a text file: ouch cannot restore symlinks from 7z",
+                        PathFmt(&dest)
+                    );
+                }
 
                 if let Err(err) = dirs.create(dest.parent().unwrap_or(output_path), None, None) {
                     conflict_error = Some(err);

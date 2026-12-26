@@ -2338,6 +2338,35 @@ fn sevenz_modes_are_applied() {
     assert_eq!(mode(&out.join("private/file")), crate::utils::umasked(0o600, test_dir));
 }
 
+/// A symlink in a 7z is extracted as a text file and only the symlink gets a warning
+#[test]
+fn sevenz_symlinks_are_extracted_with_a_warning() {
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+
+    let (_tempdir, test_dir) = testdir().unwrap();
+    let archive = test_dir.join("links.7z");
+    let mut link = ArchiveEntry::new_file("link");
+    link.has_windows_attributes = true;
+    link.windows_attributes = 0x8000 | (0o120777 << 16);
+    let mut writer = ArchiveWriter::create(&archive).unwrap();
+    writer.push_archive_entry(link, Some(&b"file"[..])).unwrap();
+    let file = ArchiveEntry::new_file("file");
+    writer.push_archive_entry(file, Some(&b"data"[..])).unwrap();
+    writer.finish().unwrap();
+
+    let out = test_dir.join("out");
+    let assert = crate::utils::cargo_bin()
+        .arg("d")
+        .arg(&archive)
+        .arg("-d")
+        .arg(&out)
+        .assert()
+        .success();
+    let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
+    assert_eq!(stderr.matches("extracting symlink").count(), 1, "{stderr}");
+    assert_eq!(fs::read_to_string(out.join("link")).unwrap(), "file");
+}
+
 /// A zip archive made by ouch stores the mode of each folder
 #[cfg(unix)]
 #[test]
