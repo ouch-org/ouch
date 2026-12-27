@@ -1316,6 +1316,7 @@ fn list_depth_ignores_leading_current_dir() {
     let mut builder = tar::Builder::new(fs::File::create(&archive).unwrap());
     for (name, data) in [
         ("./", ""),
+        ("root.txt", "contents"),
         ("./top.txt", "contents"),
         ("./sub/", ""),
         ("./sub/deep.txt", "contents"),
@@ -1335,6 +1336,16 @@ fn list_depth_ignores_leading_current_dir() {
     builder.finish().unwrap();
 
     for extra in [&[][..], &["--tree"]] {
+        let root = crate::utils::cargo_bin()
+            .args(["list", archive.to_str().unwrap(), "--depth", "0", "--yes"])
+            .args(extra)
+            .assert()
+            .success();
+        let stdout = &root.get_output().stdout;
+        assert!(stdout.find(b"./").is_some(), "{extra:?}");
+        assert!(stdout.find(b"root.txt").is_none(), "{extra:?}");
+        assert!(stdout.find(b"top.txt").is_none(), "{extra:?}");
+
         let limited = crate::utils::cargo_bin()
             .args(["list", archive.to_str().unwrap(), "--depth", "1", "--yes"])
             .args(extra)
