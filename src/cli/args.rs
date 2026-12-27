@@ -6,7 +6,7 @@ use clap::{Parser, ValueHint};
 #[allow(clippy::doc_markdown)]
 /// A command-line utility for easily compressing and decompressing files and directories.
 ///
-/// Supported formats: tar, zip, gz, 7z, xz, lzma, lzip, bz/bz2, bz3, lz4, sz (Snappy), zst, rar and br.
+/// Supported formats: tar, zip, gz, 7z, xz, lzma, lzip, bz2, bz3, lz4, sz (Snappy), zst, rar and br.
 ///
 /// Repository: https://github.com/ouch-org/ouch
 #[derive(Parser, Debug, PartialEq)]
