@@ -218,8 +218,14 @@ mod tree {
 
         /// Print the file tree using Unicode line characters
         pub fn print(&self, out: &mut impl Write, max_depth: Option<u32>, show_size: bool) {
-            for (i, (name, subtree)) in self.children.iter().enumerate() {
-                subtree.print_(out, name, "", i == self.children.len() - 1, 1, max_depth, show_size);
+            // At depth zero a leading ./ can still be visible. Draw branches only for visible roots.
+            let mut roots = self
+                .children
+                .iter()
+                .filter(|(name, _)| max_depth.is_none_or(|max| super::depth_of(name.as_ref()) <= max))
+                .peekable();
+            while let Some((name, subtree)) = roots.next() {
+                subtree.print_(out, name, "", roots.peek().is_none(), 1, max_depth, show_size);
             }
         }
         /// Print the tree by traversing it recursively
