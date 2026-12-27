@@ -258,7 +258,7 @@ pub fn check_invalid_compression_with_non_archive_format(
             format!("To:   --format tar.{formats}"),
         )
     } else if let Some(name) = output_path.to_string_lossy().strip_suffix(&extensions) {
-        // Suggest file.tar.bz.xz for file.bz.xz
+        // Suggest file.tar.bz2.xz for file.bz2.xz
         (
             format!("From: {}", PathFmt(output_path)),
             format!("To:   \"{name}.tar{extensions}\""),
