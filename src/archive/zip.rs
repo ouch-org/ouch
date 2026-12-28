@@ -320,8 +320,8 @@ where
     Ok(bytes)
 }
 
-/// Decode a zip symlink target's raw bytes into a path (lossless on Unix, lossy elsewhere).
-fn symlink_target_from_bytes(bytes: &[u8]) -> PathBuf {
+/// Decode a symlink target's raw bytes into a path (lossless on Unix, lossy elsewhere).
+pub(super) fn symlink_target_from_bytes(bytes: &[u8]) -> PathBuf {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -426,7 +426,7 @@ fn zip_non_utf8_error<'a>(path: &'a Path) -> impl Fn() -> FinalError + 'a {
 }
 
 /// Read a symlink target, longer targets cannot exist and would only fill memory
-fn read_symlink_target(file: &mut impl Read) -> io::Result<Vec<u8>> {
+pub(super) fn read_symlink_target(file: impl Read) -> io::Result<Vec<u8>> {
     const MAX_TARGET_LEN: u64 = 4096;
     let mut target = Vec::new();
     file.take(MAX_TARGET_LEN + 1).read_to_end(&mut target)?;
