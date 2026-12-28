@@ -10,12 +10,17 @@ on:
     paths-ignore:
       - "**/*.md"
 
+permissions:
+  contents: read
+
 jobs:
   rustfmt-nightly-check:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: "Cargo: fmt"
         run: |
@@ -27,6 +32,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: "Cargo: clippy"
         run: |

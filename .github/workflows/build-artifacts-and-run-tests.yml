@@ -29,6 +29,9 @@ on:
         type: string
         required: true
 
+permissions:
+  contents: read
+
 jobs:
   build-artifacts-and-run-tests:
     runs-on: ${{ matrix.os || 'ubuntu-latest' }}
@@ -110,6 +113,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install cross
         if: matrix.use-cross

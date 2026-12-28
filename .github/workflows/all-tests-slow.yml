@@ -4,6 +4,9 @@ on:
   schedule:
     - cron: "0 0 1,15 * *" # biweekly
 
+permissions:
+  contents: read
+
 jobs:
   run-tests-for-all-combinations:
     uses: ./.github/workflows/build-artifacts-and-run-tests.yml
