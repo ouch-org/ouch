@@ -4,8 +4,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use fs_err as fs;
-
 /// Determines which files should be read or ignored during directory walking
 pub struct FileVisibilityPolicy {
     /// Enables reading .ignore files.
@@ -103,8 +101,9 @@ impl FileVisibilityPolicy {
         builder.build()
     }
 
-    // workaround for ignore::Walk failing if the first given path is a broken symlink
-    // even if follow_symlinks is set to false
+    // workaround for ignore::Walk always following the root path even when
+    // follow_symlinks is false, which fails on broken symlinks and descends
+    // into symlinked directories (producing un-extractable archives)
     //
     // used by tar and zip
     pub fn workaround_build_walker_or_broken_link_path(
@@ -112,16 +111,15 @@ impl FileVisibilityPolicy {
         explicit_path: &Path,
         filename: &OsStr,
     ) -> Box<dyn Iterator<Item = Result<PathBuf, ignore::Error>> + 'static> {
-        let is_broken_symlink = explicit_path.is_symlink() && fs::metadata(explicit_path).is_err();
-
-        let iter: Box<dyn Iterator<Item = Result<PathBuf, ignore::Error>>> = if is_broken_symlink {
-            Box::new(iter::once(Ok(PathBuf::from(filename))))
-        } else {
-            Box::new(
-                self.build_walker(filename)
-                    .map(|result| result.map(ignore::DirEntry::into_path)),
-            )
-        };
+        let iter: Box<dyn Iterator<Item = Result<PathBuf, ignore::Error>>> =
+            if !self.follow_symlinks && explicit_path.is_symlink() {
+                Box::new(iter::once(Ok(PathBuf::from(filename))))
+            } else {
+                Box::new(
+                    self.build_walker(filename)
+                        .map(|result| result.map(ignore::DirEntry::into_path)),
+                )
+            };
         iter
     }
 }

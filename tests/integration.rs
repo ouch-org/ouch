@@ -563,6 +563,108 @@ fn symlink_pack_and_unpack() -> Result<()> {
     Ok(())
 }
 
+/// Passing a symlink to a non-empty directory directly as an input argument must store
+/// only the symlink itself (not its children) unless `--follow-symlinks` is set.
+#[cfg(unix)]
+#[test]
+fn directory_symlink_input_not_followed_without_flag() -> Result<()> {
+    for ext in MainDirectoryExtension::iter() {
+        if let MainDirectoryExtension::SevenZ = ext {
+            // 7z doesn't support symlinks
+            continue;
+        }
+        eprintln!("ext = {ext}");
+
+        let (_tempdir, dir) = testdir()?;
+        let real_dir = dir.join("real_dir");
+        fs::create_dir_all(real_dir.join("sub"))?;
+        fs::write(real_dir.join("a.txt"), "hello")?;
+        fs::write(real_dir.join("sub/b.txt"), "world")?;
+
+        let dir_link = dir.join("dir_link");
+        std::os::unix::fs::symlink("real_dir", &dir_link)?;
+
+        let archive = dir.join(format!("archive.{ext}"));
+        crate::utils::cargo_bin()
+            .arg("compress")
+            .arg(&dir_link)
+            .arg(&archive)
+            .assert()
+            .success();
+
+        // Only the symlink entry itself should be stored, not its target's children.
+        let listed = crate::utils::cargo_bin()
+            .arg("list")
+            .arg("--quiet")
+            .arg(&archive)
+            .assert()
+            .success();
+        let stdout = String::from_utf8(listed.get_output().stdout.clone())?;
+        let entries: Vec<&str> = stdout.lines().collect();
+        assert_eq!(
+            entries,
+            vec!["dir_link"],
+            "unexpected archive entries for {ext}: {entries:?}"
+        );
+
+        let output = dir.join("output");
+        crate::utils::cargo_bin()
+            .arg("decompress")
+            .arg(&archive)
+            .arg("--dir")
+            .arg(&output)
+            .assert()
+            .success();
+
+        let extracted = output.join("dir_link");
+        assert!(
+            extracted.is_symlink(),
+            "extracted entry should remain a symlink for {ext}"
+        );
+        assert_eq!(fs::read_link(&extracted)?, Path::new("real_dir"));
+
+        // With --follow-symlinks, the linked directory and its contents should be archived.
+        let archive_followed = dir.join(format!("archive_followed.{ext}"));
+        crate::utils::cargo_bin()
+            .env("OUCH_NO_SANDBOX", "1")
+            .arg("compress")
+            .arg("--follow-symlinks")
+            .arg(&dir_link)
+            .arg(&archive_followed)
+            .assert()
+            .success();
+
+        let output_followed = dir.join("output_followed");
+        crate::utils::cargo_bin()
+            .arg("decompress")
+            .arg(&archive_followed)
+            .arg("--dir")
+            .arg(&output_followed)
+            .assert()
+            .success();
+
+        let extracted_followed = output_followed.join("dir_link");
+        assert!(!extracted_followed.is_symlink());
+        assert!(extracted_followed.is_dir());
+        assert_eq!(fs::read_to_string(extracted_followed.join("a.txt"))?, "hello");
+        assert_eq!(fs::read_to_string(extracted_followed.join("sub/b.txt"))?, "world");
+
+        // A broken symlink passed directly with --follow-symlinks must still fail.
+        let broken_link = dir.join("broken_link");
+        std::os::unix::fs::symlink("does_not_exist", &broken_link)?;
+        let archive_broken = dir.join(format!("archive_broken.{ext}"));
+        crate::utils::cargo_bin()
+            .env("OUCH_NO_SANDBOX", "1")
+            .arg("compress")
+            .arg("--follow-symlinks")
+            .arg(&broken_link)
+            .arg(&archive_broken)
+            .assert()
+            .failure();
+    }
+    Ok(())
+}
+
 /// Test that broken symlinks are handled correctly by formats that support it.
 #[cfg(unix)]
 #[test]
