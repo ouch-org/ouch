@@ -140,10 +140,15 @@ pub fn compress_files(
                 Box::new(writer.auto_finish())
             }
             Lzip => {
-                let options = level.map_or_else(Default::default, |l| {
+                let mut options = level.map_or_else(Default::default, |l| {
                     lzma_rust2::LzipOptions::with_preset(l.clamp(0, 9) as u32)
                 });
-                let writer = lzma_rust2::LzipWriter::new(encoder, options);
+                // Members of twice the dictionary size like plzip
+                // A single file that fits in one member gives the same bytes as the single-threaded writer
+                let member_size = 2 * options.lzma_options.dict_size as u64;
+                options.set_member_size(NonZeroU64::new(member_size));
+                // Use up to 256 PHYSICAL cores for compression
+                let writer = lzma_rust2::LzipWriterMt::new(encoder, options, physical_thread_count() as u32)?;
                 Box::new(writer.auto_finish())
             }
             Snappy => Box::new({
