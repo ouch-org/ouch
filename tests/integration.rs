@@ -722,6 +722,8 @@ fn compress_refuses_files_with_same_name() {
             fs::create_dir_all(dir.join(parent).join("x")).unwrap();
             fs::write(dir.join(parent).join("x").join(parent), parent).unwrap();
             fs::write(dir.join(parent).join("x/same"), "same").unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("same", dir.join(parent).join("x/link")).unwrap();
         }
         fs::write(dir.join("a/x/hard"), "hard").unwrap();
         fs::hard_link(dir.join("a/x/hard"), dir.join("b/x/hard")).unwrap();
@@ -3089,6 +3091,26 @@ fn split_7z_archive_with_all_volumes() {
     let file = dir.join("archive").join("data").join("file.txt");
     assert_eq!("split content", fs::read_to_string(file).unwrap());
     assert!(volumes.iter().all(|volume| !dir.join(volume).exists()));
+}
+
+/// An entry never replaces a later volume of its archive.
+#[test]
+fn split_7z_entry_never_replaces_a_volume() {
+    let (_tempdir, dir) = testdir().unwrap();
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::write(dir.join("src/a.7z.002"), "entry").unwrap();
+    ouch!("c", dir.join("src/a.7z.002"), dir.join("a.7z"));
+    let archive = fs::read(dir.join("a.7z")).unwrap();
+    let (first, second) = archive.split_at(archive.len() / 2);
+    fs::write(dir.join("a.7z.001"), first).unwrap();
+    fs::write(dir.join("a.7z.002"), second).unwrap();
+
+    crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["--yes", "d", "--here", "a.7z.001"])
+        .assert()
+        .failure();
+    assert_eq!(second, fs::read(dir.join("a.7z.002")).unwrap());
 }
 
 // --remove keeps the archive while an entry is skipped and removes it after a full unpack

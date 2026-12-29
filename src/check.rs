@@ -242,7 +242,7 @@ pub fn check_files_with_same_name(files: &[PathBuf], output_path: &Path, policy:
         for path in paths.flatten() {
             let name = path.strip_prefix(parent).unwrap_or(&path).to_path_buf();
             if let Some(other) = stored.insert(name, path.clone())
-                && !can_be_merged(&other, &path)?
+                && !can_be_merged(&other, &path, policy.follow_symlinks)?
             {
                 return Err(
                     FinalError::with_title(format!("Cannot compress to {}", PathFmt(output_path)))
@@ -260,9 +260,12 @@ pub fn check_files_with_same_name(files: &[PathBuf], output_path: &Path, policy:
     Ok(())
 }
 
-/// Folders and equal files can be merged without a loss.
-fn can_be_merged(a: &Path, b: &Path) -> Result<bool> {
-    let (a_meta, b_meta) = (fs::symlink_metadata(a)?, fs::symlink_metadata(b)?);
+/// Folders and equal files or links can be merged without a loss.
+fn can_be_merged(a: &Path, b: &Path, follow_symlinks: bool) -> Result<bool> {
+    if !follow_symlinks && (a.is_symlink() || b.is_symlink()) {
+        return Ok(a.is_symlink() && b.is_symlink() && fs::read_link(a)? == fs::read_link(b)?);
+    }
+    let (a_meta, b_meta) = (fs::metadata(a)?, fs::metadata(b)?);
     if !a_meta.is_file() || !b_meta.is_file() {
         return Ok(a_meta.is_dir() && b_meta.is_dir());
     }

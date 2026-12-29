@@ -333,7 +333,13 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 })
                 .collect();
 
-            utils::set_input_files(&files);
+            // Later volumes of split archives are inputs too
+            let mut inputs: Vec<PathBuf> = files.iter().filter(|path| !is_path_stdin(path)).cloned().collect();
+            for file in &files {
+                inputs.extend(utils::split_7z_volumes(file)?);
+                inputs.extend(utils::rar_volumes(file));
+            }
+            utils::set_input_files(&inputs);
 
             // Resolve conflicts and create output dirs before the sandbox applies.
             // claimed targets make duplicate basenames conflict instead of silently merging
@@ -371,16 +377,8 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             // Read on inputs and read-write on each output directory.
             {
                 let mut policy = SandboxPolicy::new();
-                for f in &files {
-                    if !is_path_stdin(f) {
-                        policy.allow_read(sandbox::canonicalize_for_sandbox(f));
-                    }
-                    for volume in utils::split_7z_volumes(f)? {
-                        policy.allow_read(sandbox::canonicalize_for_sandbox(&volume));
-                    }
-                    for volume in utils::rar_volumes(f) {
-                        policy.allow_read(sandbox::canonicalize_for_sandbox(&volume));
-                    }
+                for input in &inputs {
+                    policy.allow_read(sandbox::canonicalize_for_sandbox(input));
                 }
 
                 // Collect the directories the warnings refer to while building the policy.

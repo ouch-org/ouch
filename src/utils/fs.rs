@@ -115,11 +115,7 @@ static INPUT_FILES: OnceLock<Vec<PathBuf>> = OnceLock::new();
 
 /// Remember the input files to keep any output from replacing one of them.
 pub fn set_input_files(paths: &[PathBuf]) {
-    let inputs = paths
-        .iter()
-        .filter(|path| !is_path_stdin(path))
-        .filter_map(|path| fs::canonicalize(path).ok())
-        .collect();
+    let inputs = paths.iter().filter_map(|path| fs::canonicalize(path).ok()).collect();
     let _ = INPUT_FILES.set(inputs);
 }
 
