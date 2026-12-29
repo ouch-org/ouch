@@ -123,10 +123,13 @@ pub fn prompt_user_for_file_conflict_resolution(
 ///
 /// Returns the new file name in case the user asked to rename the file to avoid
 /// the conflict.
+///
+/// An old file is only removed when `check_before_overwrite` succeeds.
 pub fn create_file_or_prompt_on_conflict(
     path: &Path,
     question_policy: QuestionPolicy,
     question_action: QuestionAction,
+    check_before_overwrite: impl FnOnce() -> Result<()>,
 ) -> Result<Option<(fs::File, PathBuf)>> {
     let path = path.to_owned();
 
@@ -163,6 +166,7 @@ pub fn create_file_or_prompt_on_conflict(
                     .hint("Remove it or choose a different output file name.")
                     .into());
             }
+            check_before_overwrite()?;
             utils::remove_file_or_dir(&path)?;
             path
         }

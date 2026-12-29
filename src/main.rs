@@ -47,6 +47,10 @@ fn main() {
         eprintln!("{err}");
         std::process::exit(EXIT_FAILURE);
     }
+    // Skipped entries were reported as warnings but the run is still incomplete
+    if utils::entry_failed() {
+        std::process::exit(EXIT_FAILURE);
+    }
 }
 
 fn run() -> Result<()> {

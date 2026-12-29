@@ -34,6 +34,8 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
 
     let mut files_unpacked = 0;
     let mut dirs = CreatedDirs::new(output_folder);
+    // Later hard links need the new path of a file that the user renamed
+    let mut renamed = HashMap::new();
 
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -42,6 +44,19 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
         if entry.path()?.components().any(|c| c == std::path::Component::ParentDir) {
             warning!("Skipped {} because its path contains ..", PathFmt(&entry.path()?));
             crate::utils::mark_entry_unextracted();
+            continue;
+        }
+
+        // the tar crate would write the sparse map of a PAX sparse file as its content
+        let pax_sparse = entry.pax_extensions()?.is_some_and(|mut extensions| {
+            extensions.any(|e| e.is_ok_and(|e| e.key_bytes().starts_with(b"GNU.sparse.")))
+        });
+        if pax_sparse {
+            warning!(
+                "Skipped {} because PAX sparse files are not supported",
+                PathFmt(&entry.path()?)
+            );
+            crate::utils::mark_entry_failed();
             continue;
         }
 
@@ -93,7 +108,7 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
                     continue;
                 };
                 let dest = canonical_dest_inside_root(output_folder, &dest)?;
-                fs::hard_link(&full_target_path, &dest)?;
+                fs::hard_link(renamed.get(&full_target_path).unwrap_or(&full_target_path), &dest)?;
                 written = Some(dest);
             }
             tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse => {
@@ -123,17 +138,23 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
                 let mtime = header.mtime().ok().and_then(unix_time);
                 dirs.create(&output_folder.join(safe_relpath), Some(header.mode()?), mtime)?;
             }
-            // Devices and fifos are not extracted so they exist only in the archive
-            tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo => {
+            tar::EntryType::XGlobalHeader => continue,
+            // Devices, fifos and other types are not extracted and exist only in the archive
+            _ => {
+                warning!(
+                    "Skipped {} because fifos, devices and other special entries are not supported",
+                    PathFmt(&entry.path()?)
+                );
                 crate::utils::mark_entry_unextracted();
                 continue;
             }
-            _ => continue,
         }
 
-        let unpacked_path = match written {
-            Some(path) => path,
-            None => output_folder.join(entry.path()?),
+        let path = output_folder.join(entry.path()?);
+        let unpacked_path = written.unwrap_or_else(|| path.clone());
+        match unpacked_path.file_name() == path.file_name() {
+            true => renamed.remove(&path),
+            false => renamed.insert(path, unpacked_path.clone()),
         };
 
         if entry.header().entry_type().is_dir() {
@@ -278,6 +299,8 @@ where
                 let inode_identifier = (metadata.dev(), metadata.ino());
 
                 match seen_inode.get(&inode_identifier) {
+                    // The file is already stored under this name
+                    Some(target_path) if *target_path == path => continue,
                     Some(target_path) => {
                         let mut header = tar::Header::new_gnu();
                         header.set_entry_type(tar::EntryType::Link);
