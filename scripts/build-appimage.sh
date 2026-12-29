@@ -14,7 +14,8 @@ if [ -z "$BINARY" ] || [ -z "$APPIMAGE_ARCH" ] || [ -z "$OUTPUT" ]; then
 fi
 
 case "$APPIMAGE_ARCH" in
-    x86_64 | aarch64) ;;
+    x86_64) RUNTIME_SHA256="2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d" ;;
+    aarch64) RUNTIME_SHA256="00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444" ;;
     *)
         echo "unsupported AppImage arch: $APPIMAGE_ARCH" >&2
         exit 1
@@ -22,6 +23,7 @@ case "$APPIMAGE_ARCH" in
 esac
 
 APPIMAGETOOL_VERSION="1.9.0"
+RUNTIME_VERSION="20251108"
 
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
@@ -58,8 +60,8 @@ chmod +x "$APPDIR/AppRun"
 
 # appimagetool runs on the build host, so download it for the host arch
 case "$(uname -m)" in
-    x86_64) TOOL_ARCH="x86_64" ;;
-    aarch64 | arm64) TOOL_ARCH="aarch64" ;;
+    x86_64) TOOL_ARCH="x86_64" TOOL_SHA256="46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1" ;;
+    aarch64 | arm64) TOOL_ARCH="aarch64" TOOL_SHA256="04f45ea45b5aa07bb2b071aed9dbf7a5185d3953b11b47358c1311f11ea94a96" ;;
     *)
         echo "unsupported host arch for appimagetool: $(uname -m)" >&2
         exit 1
@@ -69,11 +71,14 @@ esac
 APPIMAGETOOL="$WORKDIR/appimagetool"
 wget -q -O "$APPIMAGETOOL" \
     "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-${TOOL_ARCH}.AppImage"
+# This tool runs in the job that signs the release
+echo "$TOOL_SHA256  $APPIMAGETOOL" | sha256sum --check --quiet
 chmod +x "$APPIMAGETOOL"
 
 RUNTIME="$WORKDIR/runtime-$APPIMAGE_ARCH"
 wget -q -O "$RUNTIME" \
-    "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-$APPIMAGE_ARCH"
+    "https://github.com/AppImage/type2-runtime/releases/download/${RUNTIME_VERSION}/runtime-$APPIMAGE_ARCH"
+echo "$RUNTIME_SHA256  $RUNTIME" | sha256sum --check --quiet
 
 # no FUSE needed in CI; unset SOURCE_DATE_EPOCH or mksquashfs aborts (appimagetool sets its own timestamp)
 env -u SOURCE_DATE_EPOCH \
