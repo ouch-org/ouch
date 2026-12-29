@@ -3156,3 +3156,123 @@ fn compress_multiple_files_with_misplaced_archive_format_flag_reports_position()
         "output name has no 'tar', hint should point to --format: {stderr}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn tar_symlink_in_implicit_parent_dir() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let archive = dir.join("links.tar");
+    {
+        let mut builder = tar::Builder::new(fs::File::create(&archive).unwrap());
+
+        let data = b"hello";
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, "target.txt", &data[..]).unwrap();
+
+        let mut link_header = tar::Header::new_gnu();
+        link_header.set_entry_type(tar::EntryType::Symlink);
+        link_header.set_size(0);
+        link_header.set_mode(0o777);
+        builder
+            .append_link(&mut link_header, "sub/nested/link", "../../target.txt")
+            .unwrap();
+
+        builder.finish().unwrap();
+    }
+
+    let out = dir.join("out");
+    crate::utils::cargo_bin()
+        .args(["decompress"])
+        .arg(&archive)
+        .arg("--dir")
+        .arg(&out)
+        .assert()
+        .success();
+
+    let link = out.join("sub/nested/link");
+    assert!(link.is_symlink());
+    assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from("../../target.txt"));
+    assert_eq!(fs::read_to_string(&link).unwrap(), "hello");
+}
+
+#[test]
+fn tar_hardlink_in_implicit_parent_dir() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let archive = dir.join("hardlinks.tar");
+    {
+        let mut builder = tar::Builder::new(fs::File::create(&archive).unwrap());
+
+        let data = b"hello";
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, "target.txt", &data[..]).unwrap();
+
+        let mut link_header = tar::Header::new_gnu();
+        link_header.set_entry_type(tar::EntryType::Link);
+        link_header.set_size(0);
+        builder
+            .append_link(&mut link_header, "sub/nested/hard", "target.txt")
+            .unwrap();
+
+        builder.finish().unwrap();
+    }
+
+    let out = dir.join("out");
+    crate::utils::cargo_bin()
+        .args(["decompress"])
+        .arg(&archive)
+        .arg("--dir")
+        .arg(&out)
+        .assert()
+        .success();
+
+    let target = out.join("target.txt");
+    let hard = out.join("sub/nested/hard");
+    assert_eq!(fs::read_to_string(&hard).unwrap(), "hello");
+    fs::write(&target, "updated").unwrap();
+    assert_eq!(fs::read_to_string(&hard).unwrap(), "updated");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(fs::metadata(&target).unwrap().ino(), fs::metadata(&hard).unwrap().ino());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn zip_dir_symlink_in_implicit_parent_dir() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let archive = dir.join("dir_symlink.zip");
+    {
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        zip.start_file("real_dir/file.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"hello").unwrap();
+
+        let symlink_opts = zip::write::SimpleFileOptions::default().unix_permissions(0o120777);
+        zip.add_symlink("sub/nested/dir_link/", "../../real_dir", symlink_opts)
+            .unwrap();
+        zip.finish().unwrap();
+    }
+
+    let out = dir.join("out");
+    crate::utils::cargo_bin()
+        .args(["decompress"])
+        .arg(&archive)
+        .arg("--dir")
+        .arg(&out)
+        .assert()
+        .success();
+
+    let link = out.join("sub/nested/dir_link");
+    assert!(link.is_symlink());
+    assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from("../../real_dir"));
+    assert_eq!(fs::read_to_string(link.join("file.txt")).unwrap(), "hello");
+}

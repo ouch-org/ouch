@@ -80,6 +80,7 @@ where
                     let target = symlink_target_from_bytes(&target_bytes);
 
                     validate_symlink_target(&relpath, &target)?;
+                    dirs.create(file_path.parent().unwrap_or(output_folder), None, None)?;
                     let file_path = canonical_dest_inside_root(output_folder, &file_path)?;
                     #[cfg(unix)]
                     std::os::unix::fs::symlink(&target, &file_path)?;

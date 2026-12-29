@@ -66,6 +66,7 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
 
                 validate_symlink_target(&safe_relpath, &target)?;
                 validate_dest_inside_root(output_folder, &full_path)?;
+                dirs.create(full_path.parent().unwrap_or(output_folder), None, None)?;
 
                 let Some(dest) = resolve_extraction_conflict(&full_path, question_policy)? else {
                     continue;
@@ -88,6 +89,7 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
 
                 validate_dest_inside_root(output_folder, &full_link_path)?;
                 validate_dest_inside_root(output_folder, &full_target_path)?;
+                dirs.create(full_link_path.parent().unwrap_or(output_folder), None, None)?;
 
                 let Some(dest) = resolve_extraction_conflict(&full_link_path, question_policy)? else {
                     continue;
