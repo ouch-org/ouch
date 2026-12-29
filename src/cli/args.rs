@@ -138,6 +138,113 @@ pub enum Subcommand {
     },
 }
 
+impl CliArgs {
+    /// Parse the command line, normalizing `compress` arguments first.
+    ///
+    /// Clap cannot handle options placed between the variadic `<FILES>...`
+    /// positional and the trailing `<OUTPUT>` positional (clap-rs/clap#5115).
+    /// Moving recognized options ahead of the positionals lets all argument
+    /// orders parse consistently.
+    pub fn parse() -> Self {
+        match Self::try_parse_from(std::env::args_os()) {
+            Ok(args) => args,
+            Err(err) => err.exit(),
+        }
+    }
+
+    pub fn try_parse_from<I, T>(itr: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        let args: Vec<OsString> = itr.into_iter().map(Into::into).collect();
+        <Self as Parser>::try_parse_from(normalize_compress_args(args))
+    }
+}
+
+fn normalize_compress_args(args: Vec<OsString>) -> Vec<OsString> {
+    let Some(subcommand_index) = find_compress_subcommand(&args) else {
+        return args;
+    };
+
+    let mut options = Vec::new();
+    let mut positionals = Vec::new();
+    let mut after_separator = false;
+    let mut had_separator = false;
+    let mut index = subcommand_index + 1;
+
+    while index < args.len() {
+        let arg = args[index].clone();
+        if !after_separator && arg == "--" {
+            after_separator = true;
+            had_separator = true;
+            index += 1;
+            continue;
+        }
+
+        let is_option = !after_separator && arg.to_str().is_some_and(|arg| arg.starts_with('-') && arg != "-");
+        if is_option {
+            let takes_value = option_takes_separate_value(&arg);
+            options.push(arg);
+            if takes_value && index + 1 < args.len() {
+                index += 1;
+                options.push(args[index].clone());
+            }
+        } else {
+            positionals.push(arg);
+        }
+        index += 1;
+    }
+
+    let mut normalized = args[..=subcommand_index].to_vec();
+    normalized.extend(options);
+    if had_separator {
+        normalized.push(OsString::from("--"));
+    }
+    normalized.extend(positionals);
+    normalized
+}
+
+fn find_compress_subcommand(args: &[OsString]) -> Option<usize> {
+    let mut index = 1;
+    while index < args.len() {
+        let arg = args[index].to_str()?;
+        if arg == "compress" || arg == "c" {
+            return Some(index);
+        }
+        if arg.starts_with('-') && option_takes_separate_value(&args[index]) {
+            index += 1;
+        }
+        index += 1;
+    }
+    None
+}
+
+fn option_takes_separate_value(arg: &OsString) -> bool {
+    let Some(arg) = arg.to_str() else {
+        return false;
+    };
+    if matches!(
+        arg,
+        "--format" | "--threads" | "--level" | "--password" | "--pass" | "--pw"
+    ) {
+        return true;
+    }
+    if arg.starts_with("--") {
+        return false;
+    }
+    let Some(shorts) = arg.strip_prefix('-') else {
+        return false;
+    };
+    let mut chars = shorts.chars().peekable();
+    while let Some(short) = chars.next() {
+        if matches!(short, 'f' | 'c' | 'l' | 'p') {
+            return chars.peek().is_none();
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,9 +387,9 @@ mod tests {
         let inputs = [
             "ouch compress a b c output --format tar.gz",
             // https://github.com/clap-rs/clap/issues/5115
-            // "ouch compress a b c --format tar.gz output",
-            // "ouch compress a b --format tar.gz c output",
-            // "ouch compress a --format tar.gz b c output",
+            "ouch compress a b c --format tar.gz output",
+            "ouch compress a b --format tar.gz c output",
+            "ouch compress a --format tar.gz b c output",
             "ouch compress --format tar.gz a b c output",
             "ouch --format tar.gz compress a b c output",
         ];
@@ -306,6 +413,54 @@ mod tests {
                 }
             );
         }
+
+        let inputs = [
+            "ouch compress input output --format gz",
+            "ouch compress input --format gz output",
+            "ouch compress --format gz input output",
+            "ouch compress input --format=gz output",
+            "ouch compress input -f gz output",
+            "ouch compress input -fgz output",
+        ];
+        for input in inputs {
+            test!(
+                input,
+                CliArgs {
+                    cmd: Subcommand::Compress {
+                        files: to_paths(["input"]),
+                        output: PathBuf::from("output"),
+                        hidden: false,
+                        gitignore: false,
+                        level: None,
+                        fast: false,
+                        slow: false,
+                        follow_symlinks: false,
+                        password: None,
+                    },
+                    format: Some("gz".into()),
+                    ..mock_cli_args()
+                }
+            );
+        }
+
+        test!(
+            "ouch compress a --hidden -g b --format tar.gz c output",
+            CliArgs {
+                cmd: Subcommand::Compress {
+                    files: to_paths(["a", "b", "c"]),
+                    output: PathBuf::from("output"),
+                    hidden: true,
+                    gitignore: true,
+                    level: None,
+                    fast: false,
+                    slow: false,
+                    follow_symlinks: false,
+                    password: None,
+                },
+                format: Some("tar.gz".into()),
+                ..mock_cli_args()
+            }
+        );
     }
 
     #[test]
