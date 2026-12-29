@@ -197,6 +197,7 @@ pub fn build_archive<W>(
     writer: W,
     file_visibility_policy: FileVisibilityPolicy,
     follow_symlinks: bool,
+    level: Option<i16>,
     password: Option<&[u8]>,
 ) -> Result<W>
 where
@@ -209,6 +210,10 @@ where
     // the format is widely supported and the 20B cost is negligible
     let default_options = zip::write::SimpleFileOptions::default().large_file(true);
     let default_executable_options = default_options.unix_permissions(0o755);
+    // Without zlib files are stored without compression, and zip refuses a level for those
+    let level = level
+        .filter(|_| cfg!(feature = "use_zlib"))
+        .map(|l| l.clamp(1, 9).into());
     // Zip cannot encrypt entry names, only the data of files and symlinks
     let encrypted = |options: zip::write::SimpleFileOptions| match password {
         Some(password) => options.with_aes_encryption_bytes(zip::AesMode::Aes256, password),
@@ -293,8 +298,10 @@ where
                     let options = options.unix_permissions(mode);
                     // Updated last modified time
                     let last_modified_time = options.last_modified_time(get_last_modified_time(&metadata));
+                    // Folders and symlinks are stored without compression, so only files get a level
+                    let with_level = last_modified_time.compression_level(level);
 
-                    writer.start_file(entry_name, encrypted(last_modified_time))?;
+                    writer.start_file(entry_name, encrypted(with_level))?;
                     io::copy(&mut file, &mut writer)?;
                 }
                 FileType::Directory => {

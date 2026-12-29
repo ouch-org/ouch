@@ -193,6 +193,54 @@ fn negative_compression_level_is_not_maximum() {
     );
 }
 
+/// Regression test: zip and 7z ignored `--level`, `--fast` and `--slow`.
+#[test]
+fn zip_and_7z_respect_compression_level() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let before = &dir.join("before");
+    // Zip refuses a level for folders, so the input has one
+    fs::create_dir_all(before.join("folder")).unwrap();
+    let numbers = (0..50_000).map(|n| n.to_string()).join("\n");
+    fs::write(before.join("folder/file"), numbers).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("file", before.join("folder/link")).unwrap();
+
+    for format in ["zip", "7z"] {
+        for password in [None, Some("--password=ouch")] {
+            let compress = |flag: &str| {
+                let name = format!("{format}{}{flag}", password.is_some());
+                let archive = &dir.join(format!("{name}.{format}"));
+                let after = &dir.join(name);
+                crate::utils::cargo_bin()
+                    .args(["-A", "c", flag])
+                    .args(password)
+                    .args([before, archive])
+                    .assert()
+                    .success();
+                crate::utils::cargo_bin()
+                    .args(["-A", "d"])
+                    .args(password)
+                    .args([archive.as_path(), "-d".as_ref(), after.as_path()])
+                    .assert()
+                    .success();
+                assert_same_directory(before, after.join("before"), false);
+                fs::metadata(archive).unwrap().len()
+            };
+
+            let fast = compress("--fast");
+            let slow = compress("--slow");
+            // Slow is not always smaller on generated data, so only check that the level is used
+            // Without zlib a zip is not compressed and has no levels
+            if format == "7z" || cfg!(feature = "use_zlib") {
+                assert_ne!(fast, slow, "{format}: --fast and --slow gave the same size");
+            }
+            // Levels out of range are clamped
+            compress("--level=0");
+            compress("--level=-1");
+        }
+    }
+}
+
 /// Compress and decompress a single file over stdin.
 #[proptest(cases = 200)]
 fn single_file_stdin(
