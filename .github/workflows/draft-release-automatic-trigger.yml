@@ -39,7 +39,7 @@ jobs:
         run: scripts/package-release-assets.sh
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@v3
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
 
       - name: Sign release assets with cosign
         run: |
@@ -48,7 +48,7 @@ jobs:
           done
 
       - name: Create release
-        uses: softprops/action-gh-release@v3.0.6
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           draft: true
           files: output_assets/ouch-*
