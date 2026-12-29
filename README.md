@@ -199,11 +199,14 @@ sudo apt install ouch
 
 Check the [releases page](https://github.com/ouch-org/ouch/releases).
 
-Release binaries are signed with [Sigstore](https://sigstore.dev) using [`cosign`](https://github.com/sigstore/cosign). Download the asset and its `.sigstore.json` bundle from the [releases page](https://github.com/ouch-org/ouch/releases), then verify:
+`SHA256SUMS` holds the checksums of all release files and is signed with [Sigstore](https://sigstore.dev) using [`cosign`](https://github.com/sigstore/cosign). Download the asset, `SHA256SUMS` and `SHA256SUMS.sigstore.json` from the [releases page](https://github.com/ouch-org/ouch/releases), then verify:
 
 ```
-cosign verify-blob ouch-x86_64-unknown-linux-musl.tar.gz --bundle ouch-x86_64-unknown-linux-musl.tar.gz.sigstore.json --certificate-identity-regexp='^https://github.com/ouch-org/ouch/' --certificate-oidc-issuer=https://token.actions.githubusercontent.com
+cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json --certificate-identity-regexp='^https://github.com/ouch-org/ouch/\.github/workflows/draft-release-automatic-trigger\.yml@refs/tags/' --certificate-oidc-issuer=https://token.actions.githubusercontent.com &&
+sha256sum --check --ignore-missing SHA256SUMS
 ```
+
+On macOS use `shasum -a 256` instead of `sha256sum`. On Windows compare the checksum with the output of `Get-FileHash`.
 
 ### Reproducing a release build
 
@@ -218,7 +221,7 @@ export RUSTFLAGS="--remap-path-prefix=$(pwd)=."
 cargo build --locked --release --target <triple>
 ```
 
-The toolchain version is pinned in `rust-toolchain.toml` and rustup will install it automatically. Cross-compiled targets (anything using `cross-rs/cross`) inherit the cross Docker image's toolchain, which is not pinned by digest yet, so those targets are bit-for-bit reproducible only against the same `cross` image release.
+The toolchain version is pinned in `rust-toolchain.toml` and rustup will install it automatically. Cross-compiled targets (anything using `cross-rs/cross`) inherit the toolchain of the cross Docker images, which are pinned by digest in `Cross.toml`.
 
 ## Compiling from source code
 

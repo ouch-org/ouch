@@ -116,6 +116,7 @@ jobs:
         run: |
           pushd "$(mktemp -d)"
           wget https://github.com/cross-rs/cross/releases/download/v0.2.4/cross-x86_64-unknown-linux-musl.tar.gz
+          echo "7ed556a4f3d68adbf679724b839853393d44c86321c4cf0636e8aef5610be556  cross-x86_64-unknown-linux-musl.tar.gz" | sha256sum --check
           tar xf cross-x86_64-unknown-linux-musl.tar.gz
           cp cross ~/.cargo/bin
           popd
