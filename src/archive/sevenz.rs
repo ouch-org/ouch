@@ -232,22 +232,28 @@ pub fn build_archive<W>(
     output_path: &Path,
     writer: W,
     file_visibility_policy: FileVisibilityPolicy,
+    level: Option<i16>,
     password: Option<&[u8]>,
 ) -> Result<W>
 where
     W: Write + Seek,
 {
     let mut writer = sevenz_rust2::ArchiveWriter::new(writer)?;
+    let lzma2_options = level.map_or_else(Default::default, |l| {
+        sevenz_rust2::encoder_options::Lzma2Options::from_level(l.clamp(0, 9) as u32)
+    });
+    let mut content_methods = vec![lzma2_options.into()];
     if let Some(password) = password {
         let password = password.to_str().map_err(|err| Error::InvalidPassword {
             reason: err.to_string(),
         })?;
         // The header with the file names is encrypted too
-        writer.set_content_methods(vec![
+        content_methods.insert(
+            0,
             sevenz_rust2::encoder_options::AesEncoderOptions::new(password.into()).into(),
-            sevenz_rust2::EncoderMethod::LZMA2.into(),
-        ]);
+        );
     }
+    writer.set_content_methods(content_methods);
     let output_handle = Handle::from_path(output_path);
 
     for explicit_path in files {

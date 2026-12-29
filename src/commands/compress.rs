@@ -74,9 +74,24 @@ pub fn compress_files(
     if formats.is_empty() && matches!(first_format, Zip | SevenZip) && output_is_file {
         if first_format == Zip {
             let policy = file_visibility_policy;
-            archive::zip::build_archive(&files, output_path, &mut file_writer, policy, follow_symlinks, password)?;
+            archive::zip::build_archive(
+                &files,
+                output_path,
+                &mut file_writer,
+                policy,
+                follow_symlinks,
+                level,
+                password,
+            )?;
         } else {
-            archive::sevenz::build_archive(&files, output_path, &mut file_writer, file_visibility_policy, password)?;
+            archive::sevenz::build_archive(
+                &files,
+                output_path,
+                &mut file_writer,
+                file_visibility_policy,
+                level,
+                password,
+            )?;
         }
         file_writer.flush()?;
         return Ok(true);
@@ -219,6 +234,7 @@ pub fn compress_files(
                 &mut vec_buffer,
                 file_visibility_policy,
                 follow_symlinks,
+                level,
                 password,
             )?;
             vec_buffer.rewind()?;
@@ -243,7 +259,14 @@ pub fn compress_files(
             }
 
             let mut vec_buffer = Cursor::new(vec![]);
-            archive::sevenz::build_archive(&files, output_path, &mut vec_buffer, file_visibility_policy, password)?;
+            archive::sevenz::build_archive(
+                &files,
+                output_path,
+                &mut vec_buffer,
+                file_visibility_policy,
+                level,
+                password,
+            )?;
             vec_buffer.rewind()?;
             io::copy(&mut vec_buffer, &mut writer)?;
         }
