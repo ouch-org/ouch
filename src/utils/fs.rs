@@ -626,7 +626,7 @@ pub fn try_infer_format(path: &Path) -> Option<CompressionFormat> {
 }
 
 #[inline]
-pub fn create_symlink(target: &Path, full_path: &Path) -> Result<()> {
+pub fn create_symlink(target: &Path, full_path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, full_path)?;
 

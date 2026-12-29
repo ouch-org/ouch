@@ -477,10 +477,6 @@ fn unpack_rar_stdin() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 fn symlink_pack_and_unpack() -> Result<()> {
     for ext in MainDirectoryExtension::iter() {
-        if let MainDirectoryExtension::SevenZ = ext {
-            // 7z doesn't support symlinks
-            continue;
-        }
         eprintln!("ext = {ext}");
 
         let (_tempdir, root_path) = testdir()?;
@@ -569,10 +565,6 @@ fn symlink_pack_and_unpack() -> Result<()> {
 #[test]
 fn directory_symlink_input_not_followed_without_flag() -> Result<()> {
     for ext in MainDirectoryExtension::iter() {
-        if let MainDirectoryExtension::SevenZ = ext {
-            // 7z doesn't support symlinks
-            continue;
-        }
         eprintln!("ext = {ext}");
 
         let (_tempdir, dir) = testdir()?;
@@ -665,10 +657,10 @@ fn directory_symlink_input_not_followed_without_flag() -> Result<()> {
     Ok(())
 }
 
-/// Test that broken symlinks are handled correctly by formats that support it.
+/// Test that broken symlinks are stored without reading their target.
 #[cfg(unix)]
 #[test]
-fn broken_symlink_stored_successfully_when_format_supports_it() -> Result<()> {
+fn broken_symlink_stored_successfully() -> Result<()> {
     for ext in MainDirectoryExtension::iter() {
         eprintln!("ext = {ext}");
 
@@ -683,21 +675,12 @@ fn broken_symlink_stored_successfully_when_format_supports_it() -> Result<()> {
 
         assert!(broken_symlink.is_symlink());
 
-        let result = crate::utils::cargo_bin()
+        crate::utils::cargo_bin()
             .arg("compress")
             .arg(broken_symlink)
             .arg(&archive)
-            .assert();
-
-        match ext {
-            MainDirectoryExtension::SevenZ => {
-                result.failure();
-                continue;
-            }
-            MainDirectoryExtension::Tar | MainDirectoryExtension::Zip => {
-                result.success();
-            }
-        }
+            .assert()
+            .success();
 
         crate::utils::cargo_bin()
             .arg("decompress")
@@ -800,10 +783,6 @@ fn broken_symlink_error_when_compressing_with_follow_symlinks() {
 #[test]
 fn symlink_treatment_inside_nested_dirs_with_follow_symlinks_flag() {
     for (ext, follow_symlinks_flag) in MainDirectoryExtension::iter().cartesian_product([false, true]) {
-        if let MainDirectoryExtension::SevenZ = ext {
-            // 7z doesn't support symlinks
-            continue;
-        }
         eprintln!("ext = {ext}");
 
         let (_tempdir, dir) = testdir().unwrap();
@@ -852,59 +831,6 @@ fn symlink_treatment_inside_nested_dirs_with_follow_symlinks_flag() {
             !follow_symlinks_flag,
             output.join("input_a/dir1/dir2/dir3").is_symlink(),
         );
-    }
-}
-
-/// 7z cannot store symlinks, so a link to a directory must not turn into an empty directory
-#[cfg(unix)]
-#[test]
-fn directory_symlinks_in_7z_are_skipped_unless_followed() {
-    use fs::os::unix::fs::symlink;
-
-    let (_tempdir, dir) = testdir().unwrap();
-    let input = dir.join("input");
-    let outside = dir.join("outside");
-    fs::create_dir_all(input.join("real")).unwrap();
-    fs::create_dir_all(&outside).unwrap();
-    fs::write(input.join("real/file"), "inside").unwrap();
-    fs::write(outside.join("file"), "outside").unwrap();
-    symlink("real", input.join("link_inside")).unwrap();
-    symlink(&outside, input.join("link_outside")).unwrap();
-    symlink("real/file", input.join("link_file")).unwrap();
-    symlink("input", dir.join("link_input")).unwrap();
-
-    // A link given as an argument is always followed, the links below it are not
-    for (name, follow) in [("input", false), ("link_input", false), ("input", true)] {
-        eprintln!("name = {name}, follow = {follow}");
-        let archive = dir.join(format!("{name}_{follow}.7z"));
-        let output = dir.join(format!("{name}_{follow}"));
-
-        let mut cmd = crate::utils::cargo_bin();
-        cmd.arg("compress").arg(dir.join(name)).arg(&archive);
-        if follow {
-            // follow-symlinks is rejected under the sandbox so keep it off here.
-            cmd.env("OUCH_NO_SANDBOX", "1").arg("--follow-symlinks");
-        }
-        let assert = cmd.assert().success();
-        let stderr = String::from_utf8_lossy(&assert.get_output().stderr).into_owned();
-
-        ouch!("decompress", &archive, "--dir", &output);
-        let output = output.join(name);
-
-        assert_eq!(fs::read_to_string(output.join("real/file")).unwrap(), "inside");
-        assert_eq!(fs::read_to_string(output.join("link_file")).unwrap(), "inside");
-
-        for (link, contents) in [("link_inside", "inside"), ("link_outside", "outside")] {
-            if follow {
-                assert_eq!(fs::read_to_string(output.join(link).join("file")).unwrap(), contents);
-            } else {
-                assert!(!output.join(link).exists(), "{link} was stored as an empty directory");
-            }
-            let warned = stderr.lines().any(|line| {
-                line.contains("skipping symlink") && line.contains(link) && line.contains("--follow-symlinks")
-            });
-            assert_eq!(warned, !follow, "unexpected warnings for {link}: {stderr}");
-        }
     }
 }
 
@@ -2450,33 +2376,54 @@ fn sevenz_modes_are_applied() {
     assert_eq!(mode(&out.join("private/file")), crate::utils::umasked(0o600, test_dir));
 }
 
-/// A symlink in a 7z is extracted as a text file and only the symlink gets a warning
+/// A symlink in a 7z is restored, but an unsafe one is left out and nothing is written through a symlink
+#[cfg(unix)]
 #[test]
-fn sevenz_symlinks_are_extracted_with_a_warning() {
+fn sevenz_symlinks_are_restored_safely() {
     use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
 
     let (_tempdir, test_dir) = testdir().unwrap();
-    let archive = test_dir.join("links.7z");
-    let mut link = ArchiveEntry::new_file("link");
-    link.has_windows_attributes = true;
-    link.windows_attributes = 0x8000 | (0o120777 << 16);
+    let (archive, out, outside) = (
+        test_dir.join("links.7z"),
+        test_dir.join("out"),
+        test_dir.join("outside"),
+    );
+    fs::create_dir(&outside).unwrap();
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("unsafe"), "mine").unwrap();
+    std::os::unix::fs::symlink("old", out.join("safe")).unwrap();
+
     let mut writer = ArchiveWriter::create(&archive).unwrap();
-    writer.push_archive_entry(link, Some(&b"file"[..])).unwrap();
-    let file = ArchiveEntry::new_file("file");
-    writer.push_archive_entry(file, Some(&b"data"[..])).unwrap();
+    for (name, target) in [
+        ("safe", "file"),
+        ("unsafe", "../outside"),
+        ("dir", outside.to_str().unwrap()),
+    ] {
+        let mut link = ArchiveEntry::new_file(name);
+        link.has_windows_attributes = true;
+        link.windows_attributes = 0x8000 | (0o120777 << 16);
+        writer.push_archive_entry(link, Some(target.as_bytes())).unwrap();
+    }
+    for name in ["file", "dir/file"] {
+        writer
+            .push_archive_entry(ArchiveEntry::new_file(name), Some(&b"data"[..]))
+            .unwrap();
+    }
     writer.finish().unwrap();
 
-    let out = test_dir.join("out");
+    // Run without the sandbox so the checks in ouch itself are tested
     let assert = crate::utils::cargo_bin()
-        .arg("d")
+        .args(["--no-sandbox", "--yes", "decompress"])
         .arg(&archive)
-        .arg("-d")
+        .arg("--dir")
         .arg(&out)
-        .assert()
-        .success();
+        .assert();
     let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
-    assert_eq!(stderr.matches("extracting symlink").count(), 1, "{stderr}");
-    assert_eq!(fs::read_to_string(out.join("link")).unwrap(), "file");
+    assert_eq!(stderr.matches("skipping symlink").count(), 1, "{stderr}");
+    assert_eq!(fs::read_link(out.join("safe")).unwrap(), Path::new("file"));
+    assert_eq!(fs::read_to_string(out.join("file")).unwrap(), "data");
+    assert_eq!(fs::read_to_string(out.join("unsafe")).unwrap(), "mine");
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
 }
 
 /// A zip archive made by ouch stores the mode of each folder

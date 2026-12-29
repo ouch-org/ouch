@@ -105,7 +105,7 @@ impl FileVisibilityPolicy {
     // follow_symlinks is false, which fails on broken symlinks and descends
     // into symlinked directories (producing un-extractable archives)
     //
-    // used by tar and zip
+    // used by tar, zip and 7z
     pub fn workaround_build_walker_or_broken_link_path(
         &self,
         explicit_path: &Path,
