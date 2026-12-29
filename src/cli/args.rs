@@ -23,7 +23,7 @@ pub struct CliArgs {
     pub no: bool,
 
     /// Activate accessibility mode, reducing visual noise
-    #[arg(short = 'A', long, env = "ACCESSIBLE", global = true)]
+    #[arg(short = 'A', long, env = "ACCESSIBLE", global = true, value_parser = clap::builder::FalseyValueParser::new())]
     pub accessible: bool,
 
     /// Silence output

@@ -53,4 +53,13 @@ mod tests {
             .unwrap();
         assert_eq!(output, b"first, last");
     }
+
+    #[test]
+    fn fails_on_a_cut_frame() {
+        let input = frame(b"content");
+        for len in 1..input.len() {
+            let result = MultiFrameLz4Decoder::new(&input[..len]).read_to_end(&mut Vec::new());
+            assert!(result.is_err(), "{len}");
+        }
+    }
 }

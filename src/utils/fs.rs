@@ -275,6 +275,12 @@ pub fn validate_symlink_target(link_relpath: &Path, target: &Path) -> Result<()>
     Ok(())
 }
 
+/// Leave out a link that cannot be extracted and go on with the next entry like tar does.
+pub fn skip_link(link: &Path, target: &Path, reason: impl std::fmt::Display) {
+    warning!("Skipped the link {} to {}: {reason}", PathFmt(link), PathFmt(target));
+    mark_entry_failed();
+}
+
 /// Refuse to write through an on-disk symlink created by an earlier entry.
 /// Walks every existing prefix between root and dest and errors if any component is a symlink.
 pub fn validate_dest_inside_root(root: &Path, dest: &Path) -> Result<()> {
@@ -432,6 +438,7 @@ pub struct CreatedDirs {
     root: PathBuf,
     /// Device and inode of each folder with the mode and time it gets at the end
     dirs: HashMap<PathBuf, ((u64, u64), Option<u32>, Option<SystemTime>)>,
+    refused: bool,
 }
 
 impl CreatedDirs {
@@ -439,7 +446,13 @@ impl CreatedDirs {
         Self {
             root: root.to_path_buf(),
             dirs: HashMap::new(),
+            refused: false,
         }
+    }
+
+    /// Remember a refused mode or time for one warning because drives like NTFS and exFAT can refuse all of them
+    pub fn note_refused<E>(&mut self, result: std::result::Result<(), E>) {
+        self.refused |= result.is_err();
     }
 
     /// Create missing folders down to `dir` without passing a symlink and keep `mode` and `mtime` if this extraction made `dir`
@@ -496,7 +509,7 @@ impl CreatedDirs {
         if let Some((id, kept_mode, kept_mtime)) = self.dirs.get_mut(dir) {
             if let Some(mode) = mode {
                 // A folder made earlier for other entries gets the start mode now
-                set_dir_mode_and_time(dir, *id, start_mode, None)?;
+                self.refused |= set_dir_mode_and_time(dir, *id, start_mode, None).is_err();
                 *kept_mode = Some(mode);
             }
             *kept_mtime = mtime.or(*kept_mtime);
@@ -504,16 +517,47 @@ impl CreatedDirs {
         Ok(())
     }
 
+    /// Make a link at `path` and return its place or None when it is skipped
+    pub fn place_link(
+        &mut self,
+        path: &Path,
+        target: &Path,
+        question_policy: QuestionPolicy,
+        make_link: impl Fn(&Path, &Path) -> io::Result<()>,
+    ) -> Result<Option<PathBuf>> {
+        self.create(path.parent().unwrap_or(path), None, None)?;
+        let Some((dest, replace)) = ask_extraction_conflict(path, question_policy)? else {
+            return Ok(None);
+        };
+        let link = canonical_dest_inside_root(&self.root, &dest)?;
+        let result = match replace {
+            // The old file stays when the link cannot be made and a leftover temporary name is removed on drop
+            true => tempfile::Builder::new()
+                .prefix(".ouch-tmp-")
+                .make_in(link.parent().unwrap_or(&link), |temp| make_link(target, temp))
+                .and_then(|temp| fs::rename(temp.path(), &link)),
+            false => make_link(target, &link),
+        };
+        // Windows and drives like exFAT can refuse links
+        if let Err(err) = result {
+            skip_link(&dest, target, err);
+            return Ok(None);
+        }
+        Ok(Some(dest))
+    }
+
     /// Set the kept modes and times deepest first because a read-only folder would block its subfolders
-    pub fn apply(self) -> Result<()> {
+    pub fn apply(mut self) {
         let mut dirs: Vec<_> = self.dirs.into_iter().collect();
         dirs.sort_by_key(|(path, _)| Reverse(path.components().count()));
         for (path, (id, mode, mtime)) in dirs {
             if mode.is_some() || mtime.is_some() {
-                set_dir_mode_and_time(&path, id, mode, mtime)?;
+                self.refused |= set_dir_mode_and_time(&path, id, mode, mtime).is_err();
             }
         }
-        Ok(())
+        if self.refused {
+            warning!("Could not set the mode or time of some files. Drives like NTFS and exFAT can refuse them.");
+        }
     }
 }
 
@@ -690,6 +734,17 @@ pub fn create_symlink(target: &Path, full_path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     std::os::windows::fs::symlink_file(target, full_path)?;
 
+    Ok(())
+}
+
+/// Set the mode of an output file and warn when a drive like NTFS or exFAT refuses it
+#[cfg(unix)]
+pub fn set_mode_or_warn(file: &fs::File, mode: u32) -> io::Result<()> {
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+    let has_mode = file.metadata()?.permissions().mode() & 0o777 == mode;
+    if !has_mode && let Err(err) = file.set_permissions(Permissions::from_mode(mode)) {
+        warning!("{err}");
+    }
     Ok(())
 }
 

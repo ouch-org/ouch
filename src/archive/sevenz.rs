@@ -136,8 +136,7 @@ where
                 copy_limited_decompression_shared(reader, &mut writer, &mut remaining)?;
 
                 use filetime_creation as ft;
-                // Surface mtime-set failures as warnings so users know timestamps weren't preserved
-                if let Err(e) = ft::set_file_handle_times(
+                dirs.note_refused(ft::set_file_handle_times(
                     writer.get_ref().file(),
                     // A time the archive does not store is left unchanged
                     entry
@@ -149,9 +148,7 @@ where
                     entry
                         .has_creation_date
                         .then(|| ft::FileTime::from_system_time(entry.creation_date().into())),
-                ) {
-                    warning!("could not set timestamps on {}: {e}", PathFmt(&dest));
-                }
+                ));
             }
 
             files_unpacked += 1;
@@ -182,7 +179,7 @@ where
     }
     result?;
 
-    dirs.apply()?;
+    dirs.apply();
     Ok(files_unpacked)
 }
 
@@ -211,7 +208,8 @@ where
         None => sevenz_rust2::Password::empty(),
     };
     // The headers hold every entry so nothing is decompressed or written
-    let archive = sevenz_rust2::Archive::read(&mut reader, &password)?;
+    // A small crafted file can hold a huge header and 1 GiB is enough for millions of entries
+    let archive = sevenz_rust2::Archive::read_with_memory_limit(&mut reader, &password, 1024 * 1024)?;
 
     let files = archive.files.into_iter().map(|entry| {
         Ok(FileInArchive {
@@ -238,6 +236,7 @@ where
     W: Write + Seek,
 {
     let mut writer = sevenz_rust2::ArchiveWriter::new(writer)?;
+    let mut names = std::collections::HashSet::new();
     if let Some(password) = password {
         let password = password.to_str().map_err(|err| Error::InvalidPassword {
             reason: err.to_string(),
@@ -282,6 +281,11 @@ where
                 continue;
             }
 
+            // Only equal entries can have the same name here
+            if !names.insert(path.to_path_buf()) {
+                continue;
+            }
+
             info!("Compressing {}", PathFmt(path));
 
             let entry_name = path.to_str().ok_or_else(|| {
@@ -307,7 +311,13 @@ where
                 false => Some(fs::File::open(path)?),
             };
 
-            writer.push_archive_entry::<fs::File>(entry, entry_data)?;
+            use std::io::{BufRead, BufReader};
+            // The library takes an entry without data without a reader and stores no data stream for it
+            let entry_data = match entry_data.map(BufReader::new) {
+                Some(mut data) => (!data.fill_buf()?.is_empty()).then_some(data),
+                None => None,
+            };
+            writer.push_archive_entry(entry, entry_data)?;
         }
     }
 
