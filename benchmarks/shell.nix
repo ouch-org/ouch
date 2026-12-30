@@ -13,10 +13,16 @@ in
 
 mkShell {
   packages = [
+    bzip2
     gnutar
+    gzip
     hyperfine
+    lz4
     ouch
+    p7zip
     unzip
+    xz
     zip
+    zstd
   ];
 }
