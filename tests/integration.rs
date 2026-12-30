@@ -722,7 +722,12 @@ fn compress_refuses_files_with_same_name() {
         // Folders and equal files are merged and an input given twice is packed once
         compress().success();
         let output = dir.join("output");
-        ouch!("-A", "d", &archive, "-d", &output);
+        // This fails when an equal file is stored twice and causes a question
+        crate::utils::cargo_bin()
+            .arg("decompress")
+            .args([&archive, Path::new("--dir"), &output])
+            .assert()
+            .success();
         for name in ["a", "b", "same", "hard"] {
             assert_eq!(
                 name,
@@ -742,24 +747,40 @@ fn compress_refuses_files_with_same_name() {
 #[cfg(unix)]
 #[test]
 fn compress_keeps_old_archive_when_input_is_locked() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     let (_tempdir, dir) = testdir().unwrap();
-    let (locked, archive) = (dir.join("locked"), dir.join("archive.tar"));
+    let locked = dir.join("locked");
+    fs::create_dir(dir.join("d")).unwrap();
+    symlink("missing", dir.join("broken")).unwrap();
+    symlink("locked", dir.join("link")).unwrap();
+    symlink("../locked", dir.join("d/link")).unwrap();
     fs::write(&locked, "data").unwrap();
     fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
     // Root can read every file
-    if fs::File::open(&locked).is_ok() {
-        return;
-    }
+    let is_root = fs::File::open(&locked).is_ok();
 
-    fs::write(&archive, "old").unwrap();
-    crate::utils::cargo_bin()
-        .args(["--yes", "compress"])
-        .args([&locked, &archive])
-        .assert()
-        .failure();
-    assert_eq!("old", fs::read_to_string(&archive).unwrap());
+    for (input, archive, option) in [
+        ("broken", "a.gz", "--quiet"),
+        ("broken", "a.tar", "--follow-symlinks"),
+        ("locked", "a.tar", "--quiet"),
+        ("link", "a.gz", "--quiet"),
+        ("d", "a.zip", "--follow-symlinks"),
+    ] {
+        if is_root && input != "broken" {
+            continue;
+        }
+        let archive = dir.join(archive);
+        fs::write(&archive, "old").unwrap();
+        crate::utils::cargo_bin()
+            .args(["compress", "--yes", option])
+            .args([&dir.join(input), &archive])
+            .assert()
+            .failure();
+        assert_eq!("old", fs::read_to_string(&archive).unwrap(), "{input} {option}");
+    }
+    // A tar stores the link without its target
+    ouch!("c", dir.join("link"), dir.join("link.tar"));
 }
 
 #[cfg(unix)]
@@ -2248,7 +2269,7 @@ fn decompress_lz4_legacy_frame_without_extension() {
     assert_eq!(fs::read(output_dir.join("kernel-output")).unwrap(), original_content);
 }
 
-/// Zip entries whose stored mode lacks Unix file-type bits must fall back to default permissions.
+/// Python writes modes without Unix file-type bits but a mode that locks out the owner is garbage.
 #[test]
 fn missing_file_type_unix_permissions() {
     let (_tempdir, test_dir) = testdir().unwrap();
@@ -2261,13 +2282,19 @@ fn missing_file_type_unix_permissions() {
         let mut zip = zip::ZipWriter::new(file);
         zip.start_file("test_file.txt", SimpleFileOptions::default()).unwrap();
         zip.write_all(b"hello world").unwrap();
+        zip.start_file("garbage", SimpleFileOptions::default()).unwrap();
+        zip.add_directory("folder", SimpleFileOptions::default()).unwrap();
         zip.finish().unwrap();
     }
 
-    // Overwrite external_attributes in the central directory with 0o777<<16: permission bits but no S_IFMT.
+    // Overwrite external_attributes in the central directory with permission bits but no S_IFMT.
     let mut bytes = std::fs::read(&bad_perms_zip).unwrap();
-    let cd = bytes.windows(4).position(|w| w == [0x50, 0x4b, 0x01, 0x02]).unwrap();
-    bytes[cd + 38..cd + 42].copy_from_slice(&(0o777u32 << 16).to_le_bytes());
+    let entries: Vec<_> = (0..bytes.len())
+        .filter(|at| bytes[*at..].starts_with(b"PK\x01\x02"))
+        .collect();
+    for (cd, mode) in entries.into_iter().zip([0o777u32, 0o4032, 0o600]) {
+        bytes[cd + 38..cd + 42].copy_from_slice(&(mode << 16).to_le_bytes());
+    }
     std::fs::write(&bad_perms_zip, &bytes).unwrap();
 
     let out_dir = test_dir.join("out");
@@ -2286,10 +2313,15 @@ fn missing_file_type_unix_permissions() {
             .unwrap()
             .permissions()
             .mode();
-        // The bogus 0o777 must be ignored, so the extracted file is not owner-executable.
-        assert_eq!(mode & 0o100, 0, "invalid zip mode must not be applied");
+        // The mode is applied, so the extracted file is owner-executable.
+        assert_ne!(mode & 0o100, 0, "a zip mode without file-type bits must be applied");
         // And no setuid/setgid/sticky bits leak through.
         assert_eq!(mode & 0o7000, 0, "special bits must not be applied");
+        let mode = std::fs::metadata(out_dir.join("garbage")).unwrap().permissions().mode();
+        assert_ne!(mode & 0o400, 0, "the owner must be able to read the file");
+        // The mode of a file would lock the folder and the folder stays private.
+        let mode = std::fs::metadata(out_dir.join("folder")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o744, 0o700, "a folder must keep its execute bit");
     }
 }
 
@@ -3459,5 +3491,231 @@ fn decompress_with_format_names_output_folder() {
             .success();
         assert_eq!("content", fs::read_to_string(dir.join(output).join("f.txt")).unwrap());
         assert_eq!(before, fs::read(dir.join(input)).unwrap());
+    }
+}
+
+/// Single files share a folder inside the current folder and never replace a file that has its name.
+#[test]
+fn decompress_rotated_logs() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let cases = [
+        ("app.log.1", "app.log.1"),
+        ("app.log.2", "app.log.2"),
+        ("web.log.1", "web.log"),
+        ("web.log.2", "web.log"),
+        ("..x", "..x"),
+    ];
+    for (name, _) in cases {
+        fs::write(dir.join(name), name).unwrap();
+        ouch!("c", dir.join(name), dir.join(format!("{name}.gz")));
+        fs::remove_file(dir.join(name)).unwrap();
+    }
+    fs::write(dir.join("app.log"), "current").unwrap();
+
+    crate::utils::cargo_bin()
+        .current_dir(dir)
+        .arg("decompress")
+        .args(cases.map(|(name, _)| format!("{name}.gz")))
+        .assert()
+        .success();
+
+    for (name, folder) in cases {
+        assert_eq!(name, fs::read_to_string(dir.join(folder).join(name)).unwrap());
+    }
+    assert_eq!("current", fs::read_to_string(dir.join("app.log")).unwrap());
+}
+
+/// ouch cannot create rar archives and keeps an old one.
+#[test]
+fn compress_to_rar_keeps_old_archive() {
+    let (_tempdir, dir) = testdir().unwrap();
+    fs::write(dir.join("f"), "content").unwrap();
+    fs::write(dir.join("old.rar"), "old").unwrap();
+
+    crate::utils::cargo_bin()
+        .args(["--yes", "compress"])
+        .args([dir.join("f"), dir.join("old.rar")])
+        .assert()
+        .failure();
+    assert_eq!("old", fs::read_to_string(dir.join("old.rar")).unwrap());
+}
+
+/// A link that cannot be extracted is left out and does not cost an old file.
+#[test]
+fn decompress_leaves_out_bad_links() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let mut tar = tar::Builder::new(fs::File::create(dir.join("a.tar")).unwrap());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(0);
+    for (kind, name, target) in [
+        (tar::EntryType::Link, "f", "missing"),
+        (tar::EntryType::Link, "f", "../outside"),
+        (tar::EntryType::Symlink, "f", "../outside"),
+        (tar::EntryType::Symlink, "unlisted/link", "f"),
+    ] {
+        header.set_entry_type(kind);
+        tar.append_link(&mut header, name, target).unwrap();
+    }
+    tar.into_inner().unwrap();
+
+    let mut zip = zip::ZipWriter::new(fs::File::create(dir.join("a.zip")).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    zip.add_symlink("f", "../outside", options).unwrap();
+    zip.add_symlink("unlisted/link", "f", options).unwrap();
+    zip.finish().unwrap();
+
+    for archive in ["a.tar", "a.zip"] {
+        let out = dir.join(format!("{archive}-out"));
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("f"), "mine").unwrap();
+        crate::utils::cargo_bin()
+            .args(["decompress", "--yes"])
+            .args([&dir.join(archive), Path::new("--dir"), &out])
+            .assert()
+            .failure();
+        assert_eq!("mine", fs::read_to_string(out.join("f")).unwrap());
+        // Windows can refuse this link too
+        assert!(cfg!(windows) || out.join("unlisted/link").is_symlink());
+    }
+}
+
+/// Absolute names from tar -P are extracted below the output folder and links get their folder too.
+#[cfg(unix)]
+#[test]
+fn decompress_tar_with_absolute_names() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let mut tar = tar::Builder::new(fs::File::create(dir.join("a.tar")).unwrap());
+    for (name, target, kind) in [
+        ("/a/f", "", tar::EntryType::Regular),
+        ("/b/hard", "/a/f", tar::EntryType::Link),
+        ("/c/soft", "../a/f", tar::EntryType::Symlink),
+    ] {
+        // The tar crate refuses to write absolute names
+        let mut header = tar::Header::new_gnu();
+        let gnu = header.as_gnu_mut().unwrap();
+        gnu.name[..name.len()].copy_from_slice(name.as_bytes());
+        gnu.linkname[..target.len()].copy_from_slice(target.as_bytes());
+        header.set_entry_type(kind);
+        header.set_mode(0o644);
+        header.set_size(0);
+        header.set_cksum();
+        tar.append(&header, std::io::empty()).unwrap();
+    }
+    tar.into_inner().unwrap();
+
+    ouch!("d", dir.join("a.tar"), "--dir", dir.join("out"));
+    assert!(dir.join("out/b/hard").is_file());
+    assert!(dir.join("out/c/soft").is_symlink());
+}
+
+/// A later entry of a tar replaces an earlier one but never a file of the user without a question.
+#[test]
+fn decompress_tar_with_repeated_entries() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let mut tar = tar::Builder::new(fs::File::create(dir.join("a.tar")).unwrap());
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(3);
+    for content in ["old", "new"] {
+        tar.append_data(&mut header, "f", content.as_bytes()).unwrap();
+    }
+    // tar stores a file that is given twice as a link to itself
+    header.set_entry_type(tar::EntryType::Link);
+    header.set_size(0);
+    tar.append_link(&mut header, "f", "f").unwrap();
+    // A file can become a folder between two runs of tar -r
+    header.set_entry_type(tar::EntryType::Regular);
+    tar.append_data(&mut header, "g", std::io::empty()).unwrap();
+    header.set_mode(0o755);
+    header.set_entry_type(tar::EntryType::Directory);
+    tar.append_data(&mut header, "g", std::io::empty()).unwrap();
+    tar.into_inner().unwrap();
+
+    for (option, old, file, content) in [
+        ("--yes", "", "f", "new"),
+        ("--no", "", "f", "new"),
+        ("--yes", "mine", "f", "new"),
+        ("--no", "mine", "f", "mine"),
+        // The question comes once and the later entries follow to the new name
+        ("--quiet", "mine", "f_1", "new"),
+    ] {
+        let out = dir.join(format!("out{option}{old}"));
+        fs::create_dir(&out).unwrap();
+        if !old.is_empty() {
+            fs::write(out.join("f"), old).unwrap();
+        }
+        crate::utils::cargo_bin()
+            .current_dir(&out)
+            .args(["decompress", "../a.tar", "--here", option])
+            .write_stdin("r\n")
+            .assert()
+            .success();
+        assert_eq!(content, fs::read_to_string(out.join(file)).unwrap(), "{option} {old}");
+        assert!(out.join("g").is_dir());
+    }
+}
+
+/// A failed write of a sparse entry stops the extraction and later entries are not extracted.
+#[cfg(target_os = "linux")]
+#[test]
+fn decompress_tar_stops_when_sparse_write_fails() {
+    const DATA: usize = 4 << 20;
+    let (_tempdir, dir) = testdir().unwrap();
+    let mut tar = tar::Builder::new(fs::File::create(dir.join("a.tar")).unwrap());
+    // A GNU sparse entry with one chunk of data, written by hand because the tar crate only reads them
+    let mut header = tar::Header::new_gnu();
+    let gnu = header.as_gnu_mut().unwrap();
+    gnu.sparse[0].offset.copy_from_slice(b"00000000000\0");
+    gnu.sparse[0]
+        .numbytes
+        .copy_from_slice(format!("{DATA:011o}\0").as_bytes());
+    gnu.set_real_size(DATA as u64);
+    header.set_entry_type(tar::EntryType::GNUSparse);
+    header.set_mode(0o644);
+    header.set_size(DATA as u64);
+    tar.append_data(
+        &mut header,
+        "sparse",
+        std::io::Read::take(std::io::repeat(1), DATA as u64),
+    )
+    .unwrap();
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(5);
+    tar.append_data(&mut header, "later", "later".as_bytes()).unwrap();
+    tar.into_inner().unwrap();
+
+    // The file size limit makes the write fail while the archive stays whole.
+    // It is in blocks of 512 or 1024 bytes and the data is far larger than 64 blocks.
+    let ouch = crate::utils::cargo_bin_command();
+    let output = std::process::Command::new("sh")
+        .current_dir(&dir)
+        .arg("-c")
+        .arg("trap '' XFSZ; ulimit -f 64; exec \"$@\" decompress a.tar --dir out --yes")
+        .arg("sh")
+        .arg(ouch.get_program())
+        // Holds the path of ouch when CI uses a runner like qemu
+        .args(ouch.get_args())
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    // The write started and was cut
+    let written = fs::metadata(dir.join("out/sparse")).unwrap().len();
+    assert!(written < DATA as u64, "{written}");
+    assert!(!dir.join("out/later").exists());
+}
+
+/// Empty files have no data stream in a 7z.
+#[test]
+fn sevenz_stores_empty_files_without_a_stream() {
+    let (_tempdir, dir) = testdir().unwrap();
+    fs::create_dir(dir.join("d")).unwrap();
+    fs::write(dir.join("d/full"), "content").unwrap();
+    fs::write(dir.join("d/empty"), "").unwrap();
+
+    ouch!("c", dir.join("d"), dir.join("a.7z"));
+    let archive = sevenz_rust2::Archive::open(dir.join("a.7z")).unwrap();
+    for entry in archive.files {
+        assert_eq!(entry.name() == "d/full", entry.has_stream());
     }
 }

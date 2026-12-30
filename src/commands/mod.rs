@@ -20,7 +20,7 @@ use crate::{
     error::{Error, FinalError},
     extension::{
         self,
-        CompressionFormat::{SevenZip, Zip},
+        CompressionFormat::{Rar, SevenZip, Zip},
         parse_format_flag, split_first_compression_format,
     },
     info, info_accessible,
@@ -118,6 +118,14 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 formats_from_flag.as_deref(),
             )?;
 
+            // Refused before an old rar is replaced by an empty file
+            if split_first_compression_format(&formats).0 == Rar {
+                #[cfg(feature = "unrar")]
+                return Err(crate::archive::rar::no_compression());
+                #[cfg(not(feature = "unrar"))]
+                return Err(Error::rar_no_support());
+            }
+
             // An input given twice is packed once
             let files: Vec<PathBuf> = IndexSet::<PathBuf>::from_iter(files).into_iter().collect();
             check::check_files_with_same_name(&files, &output_path, &file_visibility_policy)?;
@@ -155,11 +163,13 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 }
             }
 
+            // Only an archive can store a link without reading its target
+            let reads_links = follow_symlinks || !formats[0].is_archive();
             let (output_file, output_path) = match utils::create_file_or_prompt_on_conflict(
                 &output_path,
                 question_policy,
                 QuestionAction::Compression,
-                || check::check_inputs_can_be_read(&files, &output_path, &file_visibility_policy),
+                || check::check_inputs_can_be_read(&files, &output_path, &file_visibility_policy, reads_links),
             )? {
                 Some(writer) => writer,
                 None => return Ok(()),
@@ -171,7 +181,10 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             let sandbox_active = {
                 let mut policy = SandboxPolicy::new();
                 for f in &files {
-                    policy.allow_read(sandbox::canonicalize_for_sandbox(f));
+                    // The target of a stored link can be missing or locked
+                    if reads_links || !f.is_symlink() || (f.exists() && sandbox::check_access(f, false).is_ok()) {
+                        policy.allow_read(sandbox::canonicalize_for_sandbox(f));
+                    }
                 }
                 policy.set_disabled(sandbox_disabled).apply()?
             };

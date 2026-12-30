@@ -55,7 +55,7 @@ pub fn compress_files(
         };
         // Devices and pipes keep their mode
         if output_file.metadata()?.is_file() {
-            output_file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            crate::utils::set_mode_or_warn(&output_file, mode)?;
         }
     }
 
@@ -224,13 +224,7 @@ pub fn compress_files(
             vec_buffer.rewind()?;
             io::copy(&mut vec_buffer, &mut writer)?;
         }
-        Rar => {
-            #[cfg(feature = "unrar")]
-            return Err(archive::rar::no_compression());
-
-            #[cfg(not(feature = "unrar"))]
-            return Err(crate::Error::rar_no_support());
-        }
+        Rar => unreachable!("refused before the output is created"),
         SevenZip => {
             if !formats.is_empty() {
                 // Make thread own locks to keep output messages adjacent

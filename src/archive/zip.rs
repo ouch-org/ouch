@@ -24,8 +24,8 @@ use crate::{
         BytesFmt, CreatedDirs, FileType, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, canonicalize,
         cd_into_same_dir_as, copy_limited_decompression_shared, create_symlink, get_invalid_utf8_paths,
         is_same_file_as_output, max_decompressed_bytes, pretty_format_list_of_paths, read_file_type,
-        resolve_extraction_conflict, sanitize_archive_mode, validate_dest_inside_root, validate_symlink_target,
-        warn_skipping_special_file,
+        resolve_extraction_conflict, sanitize_archive_mode, skip_link, validate_dest_inside_root,
+        validate_symlink_target, warn_skipping_special_file,
     },
     warning,
 };
@@ -68,35 +68,46 @@ where
 
         display_zip_comment_if_exists(&file);
 
-        match file.name()?.ends_with('/') {
+        let mode = file.unix_mode();
+        let is_dir = file.name()?.ends_with('/');
+
+        if mode.is_some_and(|mode| mode & 0o170000 == 0o120000) {
+            // Symlink targets are arbitrary bytes on Unix, not guaranteed UTF-8; read as bytes.
+            let target_bytes = read_symlink_target(&mut file)?;
+            let target = symlink_target_from_bytes(&target_bytes);
+
+            if validate_symlink_target(&relpath, &target).is_err() {
+                skip_link(&file_path, &target, "it leads out of the output folder");
+                continue;
+            }
+            #[cfg(unix)]
+            let make_link = create_symlink;
+            #[cfg(windows)]
+            let make_link = |target: &Path, link: &Path| match is_dir {
+                true => std::os::windows::fs::symlink_dir(target, link),
+                false => create_symlink(target, link),
+            };
+            let Some(link) = dirs.place_link(&file_path, &target, question_policy, make_link)? else {
+                continue;
+            };
+            info!("linking {} -> \"{}\"", PathFmt(&link), target.display());
+            files_unpacked += 1;
+            continue;
+        }
+
+        match is_dir {
             _is_dir @ true => {
                 info!("Directory {} created", PathFmt(&file_path));
 
-                let mode = file.unix_mode();
-                let is_symlink = mode.is_some_and(|mode| mode & 0o170000 == 0o120000);
-
-                if is_symlink {
-                    // Symlink targets are arbitrary bytes on Unix, not guaranteed UTF-8; read as bytes.
-                    let target_bytes = read_symlink_target(&mut file)?;
-                    let target = symlink_target_from_bytes(&target_bytes);
-
-                    validate_symlink_target(&relpath, &target)?;
-                    let file_path = canonical_dest_inside_root(output_folder, &file_path)?;
-                    #[cfg(unix)]
-                    std::os::unix::fs::symlink(&target, &file_path)?;
-                    #[cfg(windows)]
-                    std::os::windows::fs::symlink_dir(&target, &file_path)?;
-                } else {
-                    // Only a Unix mode is used because a DOS read-only flag does not protect a folder
-                    let mode = mode.filter(|_| file.system() == zip::System::Unix);
-                    dirs.create(&file_path, mode.and_then(valid_unix_permissions), modified_time(&file))?;
-                }
+                // Only a Unix mode is used because a DOS read-only flag does not protect a folder
+                let mode = mode.filter(|_| file.system() == zip::System::Unix);
+                // Like in bsdtar a mode without a file type gets the execute bits that a folder needs
+                let execute = mode.map_or(0, |mode| if mode & 0o170000 == 0 { 0o111 } else { 0 });
+                let mode = mode.and_then(valid_unix_permissions).map(|mode| mode | execute);
+                dirs.create(&file_path, mode, modified_time(&file))?;
             }
             _is_file @ false => {
                 dirs.create(file_path.parent().unwrap_or(output_folder), None, None)?;
-
-                let mode = file.unix_mode();
-                let is_symlink = mode.is_some_and(|mode| mode & 0o170000 == 0o120000);
 
                 let Some(resolved) = resolve_extraction_conflict(&file_path, question_policy)? else {
                     continue;
@@ -104,35 +115,24 @@ where
                 let resolved = canonical_dest_inside_root(output_folder, &resolved)?;
                 let file_path = resolved.as_path();
 
-                if is_symlink {
-                    // Symlink targets are arbitrary bytes on Unix, not guaranteed UTF-8; read as bytes.
-                    let target_bytes = read_symlink_target(&mut file)?;
-                    let target = symlink_target_from_bytes(&target_bytes);
-
-                    validate_symlink_target(&relpath, &target)?;
-                    info!("linking {} -> \"{}\"", PathFmt(file_path), target.display());
-
-                    create_symlink(&target, file_path)?;
-                } else {
-                    #[cfg(unix)]
-                    let mut output_file = {
-                        use fs_err::os::unix::fs::OpenOptionsExt;
-                        let mode = file.unix_mode().and_then(valid_unix_permissions).unwrap_or(0o644);
-                        fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .mode(mode)
-                            .open(file_path)?
-                    };
-                    #[cfg(not(unix))]
-                    let mut output_file = fs::OpenOptions::new().write(true).create_new(true).open(file_path)?;
-                    {
-                        copy_limited_decompression_shared(&mut file, &mut output_file, &mut remaining)?;
-                    }
-                    set_last_modified_time(&file, &output_file)?;
-                    #[cfg(unix)]
-                    unix_set_permissions(file_path, &file)?;
+                #[cfg(unix)]
+                let mut output_file = {
+                    use fs_err::os::unix::fs::OpenOptionsExt;
+                    let mode = mode.and_then(valid_unix_permissions).unwrap_or(0o644);
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(mode)
+                        .open(file_path)?
+                };
+                #[cfg(not(unix))]
+                let mut output_file = fs::OpenOptions::new().write(true).create_new(true).open(file_path)?;
+                {
+                    copy_limited_decompression_shared(&mut file, &mut output_file, &mut remaining)?;
                 }
+                dirs.note_refused(set_last_modified_time(&file, &output_file));
+                #[cfg(unix)]
+                dirs.note_refused(unix_set_permissions(file_path, &file));
 
                 // same reason is in _is_dir: long, often not needed text
                 info!("extracted ({}) {}", BytesFmt(file.size()), PathFmt(file_path));
@@ -142,7 +142,7 @@ where
         files_unpacked += 1;
     }
 
-    dirs.apply()?;
+    dirs.apply();
     Ok(files_unpacked)
 }
 
@@ -408,9 +408,9 @@ fn system_time_from_local_datetime(datetime: PrimitiveDateTime, offset: UtcOffse
     datetime.assume_offset(offset).into()
 }
 
-/// A zip mode without Unix file-type bits isn't a real Unix mode, so its permissions are ignored.
+/// Some programs write garbage as the mode but a real one has a file type or lets the owner read
 fn valid_unix_permissions(mode: u32) -> Option<u32> {
-    (mode & 0o170000 != 0).then(|| sanitize_archive_mode(mode))
+    (mode & 0o170400 != 0).then(|| sanitize_archive_mode(mode))
 }
 
 #[cfg(unix)]

@@ -126,7 +126,7 @@ pub fn is_sandboxed() -> bool {
 
 /// Test read or write access with faccessat, which opens and creates nothing.
 #[cfg(unix)]
-fn check_access(path: &Path, write: bool) -> Result<()> {
+pub fn check_access(path: &Path, write: bool) -> Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
 
     let (mode, verb) = if write {
@@ -153,7 +153,7 @@ fn check_access(path: &Path, write: bool) -> Result<()> {
 
 /// Landlock is Linux only, so other platforms need no early check.
 #[cfg(not(unix))]
-fn check_access(_path: &Path, _write: bool) -> Result<()> {
+pub fn check_access(_path: &Path, _write: bool) -> Result<()> {
     Ok(())
 }
 

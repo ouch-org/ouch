@@ -3,7 +3,7 @@
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{self, prelude::*},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
@@ -19,8 +19,8 @@ use crate::{
     list::{FileInArchive, ListFileType},
     utils::{
         self, BytesFmt, CreatedDirs, FileType, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, canonicalize,
-        create_symlink, is_same_file_as_output, read_file_type, resolve_extraction_conflict, validate_dest_inside_root,
-        validate_entry_path, validate_symlink_target, warn_skipping_special_file,
+        create_symlink, is_same_file_as_output, normalize_safe_path, read_file_type, resolve_extraction_conflict,
+        skip_link, validate_dest_inside_root, validate_entry_path, validate_symlink_target, warn_skipping_special_file,
     },
     warning,
 };
@@ -36,6 +36,8 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
     let mut dirs = CreatedDirs::new(output_folder);
     // Later hard links need the new path of a file that the user renamed
     let mut renamed = HashMap::new();
+    // A later version of a file or link replaces the earlier one without a question like in tar
+    let mut own_files = HashSet::new();
 
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -63,6 +65,14 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
         // Set when the user renamed a file so the log can show the real path.
         let mut written = None;
 
+        let safe_relpath = validate_entry_path(&without_root(&entry.path()?))?;
+        let full_path = output_folder.join(&safe_relpath);
+        let place = renamed.get(&full_path).unwrap_or(&full_path).clone();
+        let question_policy = match own_files.contains(&safe_relpath) {
+            true => QuestionPolicy::AlwaysYes,
+            false => question_policy,
+        };
+
         // Old headers mark a folder with a trailing slash like GNU tar and the tar crate read it
         let is_old_dir = entry.header().as_ustar().is_none() && entry.path_bytes().ends_with(b"/");
         let kind = match entry.header().entry_type() {
@@ -72,55 +82,42 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
 
         match kind {
             tar::EntryType::Symlink => {
-                let raw_path = entry.path()?.into_owned();
-                let safe_relpath = validate_entry_path(&raw_path)?;
-                let full_path = output_folder.join(&safe_relpath);
                 let target = entry
                     .link_name()?
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Missing symlink target"))?;
 
-                validate_symlink_target(&safe_relpath, &target)?;
-                validate_dest_inside_root(output_folder, &full_path)?;
-
-                let Some(dest) = resolve_extraction_conflict(&full_path, question_policy)? else {
+                if validate_symlink_target(&safe_relpath, &target).is_err() {
+                    skip_link(&full_path, &target, "it leads out of the output folder");
+                    continue;
+                }
+                let Some(link) = dirs.place_link(&place, &target, question_policy, create_symlink)? else {
                     continue;
                 };
-                let dest = canonical_dest_inside_root(output_folder, &dest)?;
-                create_symlink(&target, &dest)?;
-                written = Some(dest);
+                written = Some(link);
             }
             tar::EntryType::Link => {
-                let raw_link = entry.path()?.into_owned();
-                let safe_link_path = validate_entry_path(&raw_link)?;
                 let raw_target = entry
                     .link_name()?
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Missing hardlink target"))?
-                    .into_owned();
-                let safe_target = validate_entry_path(&raw_target)?;
-
-                let full_link_path = output_folder.join(&safe_link_path);
-                let full_target_path = output_folder.join(&safe_target);
-
-                validate_dest_inside_root(output_folder, &full_link_path)?;
-                validate_dest_inside_root(output_folder, &full_target_path)?;
-
-                let Some(dest) = resolve_extraction_conflict(&full_link_path, question_policy)? else {
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Missing hardlink target"))?;
+                let target = normalize_safe_path(&without_root(&raw_target)).map(|path| output_folder.join(path));
+                let Some(target) = target.filter(|path| validate_dest_inside_root(output_folder, path).is_ok()) else {
+                    let reason = "the target is outside of the output folder or behind a link";
+                    skip_link(&full_path, &raw_target, reason);
                     continue;
                 };
-                let dest = canonical_dest_inside_root(output_folder, &dest)?;
-                fs::hard_link(renamed.get(&full_target_path).unwrap_or(&full_target_path), &dest)?;
-                written = Some(dest);
+                let target = renamed.get(&target).unwrap_or(&target);
+                let make_link = |target: &Path, link: &Path| std::fs::hard_link(target, link);
+                let Some(link) = dirs.place_link(&place, target, question_policy, make_link)? else {
+                    continue;
+                };
+                written = Some(link);
             }
             tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse => {
-                let raw_path = entry.path()?.into_owned();
-                let safe_relpath = validate_entry_path(&raw_path)?;
-                let full_path = output_folder.join(&safe_relpath);
-
                 validate_dest_inside_root(output_folder, &full_path)?;
                 // Parents made here are tracked because a later folder entry may set their mode and time
                 dirs.create(full_path.parent().unwrap_or(output_folder), None, None)?;
 
-                let Some(dest) = resolve_extraction_conflict(&full_path, question_policy)? else {
+                let Some(dest) = resolve_extraction_conflict(&place, question_policy)? else {
                     continue;
                 };
                 let target = canonical_dest_inside_root(output_folder, &dest)?;
@@ -128,15 +125,18 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
                     // The tar crate keeps the holes of a sparse file
                     entry.unpack(&target)?;
                 } else {
-                    write_file(&mut entry, &target)?;
+                    write_file(&mut entry, &target, &mut dirs)?;
                 }
                 written = Some(dest);
             }
             tar::EntryType::Directory => {
-                let safe_relpath = validate_entry_path(&entry.path()?)?;
+                // A folder replaces an earlier file of the same name like in tar
+                if own_files.remove(&safe_relpath) {
+                    fs::remove_file(&place)?;
+                }
                 let header = entry.header();
                 let mtime = header.mtime().ok().and_then(unix_time);
-                dirs.create(&output_folder.join(safe_relpath), Some(header.mode()?), mtime)?;
+                dirs.create(&full_path, Some(header.mode()?), mtime)?;
             }
             tar::EntryType::XGlobalHeader => continue,
             // Devices, fifos and other types are not extracted and exist only in the archive
@@ -150,11 +150,13 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
             }
         }
 
-        let path = output_folder.join(entry.path()?);
-        let unpacked_path = written.unwrap_or_else(|| path.clone());
-        match unpacked_path.file_name() == path.file_name() {
-            true => renamed.remove(&path),
-            false => renamed.insert(path, unpacked_path.clone()),
+        if written.is_some() {
+            own_files.insert(safe_relpath);
+        }
+        let unpacked_path = written.unwrap_or_else(|| full_path.clone());
+        match unpacked_path.file_name() == full_path.file_name() {
+            true => renamed.remove(&full_path),
+            false => renamed.insert(full_path, unpacked_path.clone()),
         };
 
         if entry.header().entry_type().is_dir() {
@@ -165,8 +167,16 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
         files_unpacked += 1;
     }
 
-    dirs.apply()?;
+    dirs.apply();
     Ok(files_unpacked)
+}
+
+/// Remove the root and the Windows drive of a name that tar -P stored like GNU tar and bsdtar do
+fn without_root(path: &Path) -> PathBuf {
+    use std::path::Component::{Prefix, RootDir};
+    path.components()
+        .filter(|component| !matches!(component, RootDir | Prefix(_)))
+        .collect()
 }
 
 /// List contents of `archive`, yielding each entry as soon as its header is read
@@ -185,7 +195,7 @@ pub fn list_archive<R: Read>(
 }
 
 /// Write a file with its final mode from the start like GNU tar and bsdtar
-fn write_file(entry: &mut tar::Entry<impl Read>, dest: &Path) -> Result<()> {
+fn write_file(entry: &mut tar::Entry<impl Read>, dest: &Path, dirs: &mut CreatedDirs) -> Result<()> {
     let mtime = entry.header().mtime().ok().and_then(unix_time);
     #[cfg(unix)]
     let mut file = {
@@ -205,8 +215,8 @@ fn write_file(entry: &mut tar::Entry<impl Read>, dest: &Path) -> Result<()> {
     let mut file = fs::OpenOptions::new().write(true).create_new(true).open(dest)?;
     io::copy(entry, &mut file)?;
     if let Some(mtime) = mtime {
-        file.file()
-            .set_times(std::fs::FileTimes::new().set_accessed(mtime).set_modified(mtime))?;
+        let times = std::fs::FileTimes::new().set_accessed(mtime).set_modified(mtime);
+        dirs.note_refused(file.file().set_times(times));
     }
     Ok(())
 }
@@ -303,6 +313,8 @@ where
                     Some(target_path) if *target_path == path => continue,
                     Some(target_path) => {
                         let mut header = tar::Header::new_gnu();
+                        // Some programs apply the mode and time of a hard link to the file
+                        header.set_metadata_in_mode(&metadata, tar::HeaderMode::Complete);
                         header.set_entry_type(tar::EntryType::Link);
                         header.set_size(0);
 

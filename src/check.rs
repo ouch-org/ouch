@@ -274,16 +274,23 @@ fn can_be_merged(a: &Path, b: &Path, follow_symlinks: bool) -> Result<bool> {
 }
 
 /// Check that all files and folders can be read before the old archive is removed.
-pub fn check_inputs_can_be_read(files: &[PathBuf], old_archive: &Path, policy: &FileVisibilityPolicy) -> Result<()> {
+pub fn check_inputs_can_be_read(
+    files: &[PathBuf],
+    old_archive: &Path,
+    policy: &FileVisibilityPolicy,
+    reads_links: bool,
+) -> Result<()> {
     // A broken link holds no old data
     let Ok(old_archive) = canonicalize(old_archive) else {
         return Ok(());
     };
     for file in files {
-        for path in policy.workaround_build_walker_or_broken_link_path(file, file.as_os_str()) {
+        // This fails for a broken link and the files behind a link are checked
+        let file = if reads_links { canonicalize(file)? } else { file.clone() };
+        for path in policy.workaround_build_walker_or_broken_link_path(&file, file.as_os_str()) {
             let path = path?;
             // The old archive is never packed and a link can be stored without its target
-            if path.is_file() && !path.is_symlink() && path != old_archive {
+            if path.is_file() && (reads_links || !path.is_symlink()) && path != old_archive {
                 fs::File::open(path)?;
             }
         }

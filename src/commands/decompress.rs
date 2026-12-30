@@ -83,15 +83,29 @@ pub fn prepare_decompress_target(
     } else if is_archive {
         output_file_path.to_path_buf()
     } else {
-        output_file_path.with_extension("")
+        // a file with this name is kept so app.log.1.gz gets the folder app.log.1 next to a file app.log
+        let folder = output_file_path.with_extension("");
+        let is_taken = fs::symlink_metadata(&folder).is_ok_and(|metadata| !metadata.is_dir());
+        // ..x.gz would be written to the parent folder because ..x without its extension is ..
+        match is_taken || folder.file_name().is_none() {
+            true => output_file_path.to_path_buf(),
+            false => folder,
+        }
     };
     let is_cwd = target == *INITIAL_CURRENT_DIR;
+    let own_path = target.join(output_file_path.file_name().unwrap_or_default());
+    // a single file shares its folder with other single files but not with an archive
+    let is_claimed = match is_archive {
+        true => claimed_targets.iter().any(|path| path.starts_with(&target)),
+        false => claimed_targets.contains(&target) || claimed_targets.contains(&own_path),
+    };
     // The claimed check skips the CWD and the --dir directory because several inputs merge there on purpose
-    let claimed_by_earlier_input = !is_cwd && !output_dir_was_explicit && claimed_targets.contains(&target);
+    let claimed_by_earlier_input = !is_cwd && !output_dir_was_explicit && is_claimed;
     let existing = fs::symlink_metadata(&target).ok();
     // a symlink is never a valid target, writing into it would leave the output directory
-    let is_empty_dir = existing.as_ref().is_some_and(|md| md.is_dir()) && target.read_dir()?.next().is_none();
-    let is_valid = !claimed_by_earlier_input && (is_cwd || existing.is_none() || is_empty_dir);
+    let is_dir = existing.as_ref().is_some_and(|md| md.is_dir());
+    let is_usable_dir = is_dir && (!is_archive || target.read_dir()?.next().is_none());
+    let is_valid = !claimed_by_earlier_input && (is_cwd || existing.is_none() || is_usable_dir);
 
     let resolved = if is_valid {
         target
@@ -104,9 +118,8 @@ pub fn prepare_decompress_target(
     if !resolved.fs_err_try_exists()? {
         fs::create_dir(&resolved)?;
     }
-    claimed_targets.insert(resolved.clone());
-
     if is_archive {
+        claimed_targets.insert(resolved.clone());
         return Ok(PreparedTarget::Target {
             dir: resolved,
             file_name: None,
@@ -257,7 +270,7 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
                     .open(&final_output_path)?;
                 // The mode is set again because the umask applies when the file is created
                 if let Some(mode) = mode {
-                    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                    crate::utils::set_mode_or_warn(&file, mode)?;
                 }
                 file
             };
@@ -400,7 +413,9 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
             if !options.output_dir_was_explicit && !options.here {
                 let _ = deduplicate_basename_wrapper(&output_path);
             }
-            info_accessible!("Successfully decompressed archive to {}", PathFmt(&output_path));
+            if crate::utils::unextracted_entries() == 0 {
+                info_accessible!("Successfully decompressed archive to {}", PathFmt(&output_path));
+            }
             info_accessible!("Files unpacked: {files_unpacked}");
         }
         DecompressionSummary::NonArchive { output_path } => {

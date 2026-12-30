@@ -32,11 +32,12 @@ pub fn unpack_archive(
     let staging = tempfile::Builder::new()
         .prefix(".ouch-tmp-")
         .tempdir_in(output_folder)?;
-    // Other users must not reach the files unrar first writes with the default mode
-    set_permission_mode(staging.path(), 0o700)?;
-    // OUCH_MAX_DECOMPRESSED_BYTES does not limit RAR entries because UnRAR writes them itself
-    extract_all(archive_path, staging.path(), password)?;
     let mut dirs = CreatedDirs::new(output_folder);
+    // Other users must not reach the files unrar first writes with the default mode
+    dirs.note_refused(set_permission_mode(staging.path(), 0o700));
+    // OUCH_MAX_DECOMPRESSED_BYTES does not limit RAR entries because UnRAR writes them itself
+    let result = extract_all(archive_path, staging.path(), password);
+    // The good files of a damaged archive are moved before the error is returned
     let files_unpacked = move_into_place(
         staging.path(),
         staging.path(),
@@ -44,7 +45,8 @@ pub fn unpack_archive(
         &mut dirs,
         question_policy,
     )?;
-    dirs.apply()?;
+    dirs.apply();
+    result?;
     Ok(files_unpacked)
 }
 
@@ -72,7 +74,7 @@ fn move_into_place(
             dirs.create(&dest, mode, metadata.modified().ok())?;
             info!("Directory {} created", PathFmt(&dest));
             // unrar set the stored mode and entries cannot be moved out of a read-only folder
-            set_permission_mode(&source, 0o700)?;
+            dirs.note_refused(set_permission_mode(&source, 0o700));
             files_unpacked += 1 + move_into_place(root, &source, output_folder, dirs, question_policy)?;
         } else if let Some(target) = resolve_extraction_conflict(&dest, question_policy)? {
             let target = canonical_dest_inside_root(output_folder, &target)?;
@@ -84,7 +86,7 @@ fn move_into_place(
                 use crate::utils::sanitize_archive_mode;
 
                 let mode = sanitize_archive_mode(metadata.permissions().mode()) & !*crate::UMASK;
-                set_permission_mode(&source, mode)?;
+                dirs.note_refused(set_permission_mode(&source, mode));
             }
             let size = metadata.len();
             fs::rename(&source, &target)?;
