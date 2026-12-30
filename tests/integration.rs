@@ -3655,6 +3655,56 @@ fn decompress_tar_with_repeated_entries() {
     }
 }
 
+/// A failed write of a sparse entry stops the extraction and later entries are not extracted.
+#[cfg(target_os = "linux")]
+#[test]
+fn decompress_tar_stops_when_sparse_write_fails() {
+    const DATA: usize = 4 << 20;
+    let (_tempdir, dir) = testdir().unwrap();
+    let mut tar = tar::Builder::new(fs::File::create(dir.join("a.tar")).unwrap());
+    // A GNU sparse entry with one chunk of data, written by hand because the tar crate only reads them
+    let mut header = tar::Header::new_gnu();
+    let gnu = header.as_gnu_mut().unwrap();
+    gnu.sparse[0].offset.copy_from_slice(b"00000000000\0");
+    gnu.sparse[0]
+        .numbytes
+        .copy_from_slice(format!("{DATA:011o}\0").as_bytes());
+    gnu.set_real_size(DATA as u64);
+    header.set_entry_type(tar::EntryType::GNUSparse);
+    header.set_mode(0o644);
+    header.set_size(DATA as u64);
+    tar.append_data(
+        &mut header,
+        "sparse",
+        std::io::Read::take(std::io::repeat(1), DATA as u64),
+    )
+    .unwrap();
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(5);
+    tar.append_data(&mut header, "later", "later".as_bytes()).unwrap();
+    tar.into_inner().unwrap();
+
+    // The file size limit makes the write fail while the archive stays whole.
+    // It is in blocks of 512 or 1024 bytes and the data is far larger than 64 blocks.
+    let ouch = crate::utils::cargo_bin_command();
+    let output = std::process::Command::new("sh")
+        .current_dir(&dir)
+        .arg("-c")
+        .arg("trap '' XFSZ; ulimit -f 64; exec \"$@\" decompress a.tar --dir out --yes")
+        .arg("sh")
+        .arg(ouch.get_program())
+        // Holds the path of ouch when CI uses a runner like qemu
+        .args(ouch.get_args())
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    // The write started and was cut
+    let written = fs::metadata(dir.join("out/sparse")).unwrap().len();
+    assert!(written < DATA as u64, "{written}");
+    assert!(!dir.join("out/later").exists());
+}
+
 /// Empty files have no data stream in a 7z.
 #[test]
 fn sevenz_stores_empty_files_without_a_stream() {

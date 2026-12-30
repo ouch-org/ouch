@@ -122,11 +122,8 @@ pub fn unpack_archive(reader: impl Read, output_folder: &Path, question_policy: 
                 };
                 let target = canonical_dest_inside_root(output_folder, &dest)?;
                 if entry.header().entry_type() == tar::EntryType::GNUSparse {
-                    // The tar crate keeps the holes of a sparse file but fails when a drive refuses its mode or time
-                    if let Err(err) = entry.unpack(&target) {
-                        warning!("{err}");
-                        crate::utils::mark_entry_failed();
-                    }
+                    // The tar crate keeps the holes of a sparse file
+                    entry.unpack(&target)?;
                 } else {
                     write_file(&mut entry, &target, &mut dirs)?;
                 }
