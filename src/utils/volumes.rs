@@ -26,10 +26,9 @@ pub fn rar_volumes(path: &Path) -> Vec<PathBuf> {
     };
     let extension = &name[stem.len()..];
     // unrar names new style volumes x.part1.rar, x.part2.rar and keeps leading zeros
-    let new_style = stem
-        .rfind(|c: char| !c.is_ascii_digit())
-        .map(|end| stem.split_at(end + 1))
-        .filter(|(base, number)| !number.is_empty() && base.to_ascii_lowercase().ends_with(".part"));
+    let base = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+    let number = &stem[base.len()..];
+    let new_style = (!number.is_empty() && base.to_ascii_lowercase().ends_with(".part")).then_some((base, number));
     let next_name = |index: usize| match new_style {
         Some((base, number)) => {
             let next = number.parse::<usize>().ok()? + index + 1;
@@ -197,5 +196,27 @@ mod tests {
         assert!(reader.seek(SeekFrom::Current(-8)).is_err());
         assert_eq!(reader.seek(SeekFrom::Start(20)).unwrap(), 20);
         assert_eq!(reader.read(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn rar_volumes_handles_multibyte_utf8_names() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Non-ASCII stem ending in a multi-byte UTF-8 character or digit after a multi-byte char
+        let plain = dir.path().join("café.rar");
+        let plain_next = dir.path().join("café.r00");
+        std::fs::write(&plain, b"").unwrap();
+        std::fs::write(&plain_next, b"").unwrap();
+        assert_eq!(rar_volumes(&plain), vec![plain_next]);
+
+        let digit_after_utf8 = dir.path().join("café1.rar");
+        std::fs::write(&digit_after_utf8, b"").unwrap();
+        assert!(rar_volumes(&digit_after_utf8).is_empty());
+
+        let part1 = dir.path().join("café.part01.rar");
+        let part2 = dir.path().join("café.part02.rar");
+        std::fs::write(&part1, b"").unwrap();
+        std::fs::write(&part2, b"").unwrap();
+        assert_eq!(rar_volumes(&part1), vec![part2]);
     }
 }
