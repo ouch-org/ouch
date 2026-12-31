@@ -1626,6 +1626,50 @@ fn compress_with_password_encrypts_or_fails() {
         .failure();
 }
 
+/// Zip does not encrypt names and sizes, so listing them needs no password
+#[test]
+fn list_encrypted_zip_without_password() {
+    let (_tempdir, dir) = testdir().unwrap();
+    fs::create_dir(dir.join("docs")).unwrap();
+    fs::write(dir.join("docs").join("in.txt"), "secret").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("in.txt", dir.join("docs").join("link")).unwrap();
+
+    crate::utils::cargo_bin()
+        .args(["compress", "docs", "out.zip", "--password", "pw"])
+        .current_dir(dir)
+        .assert()
+        .success();
+
+    let list = |password: &[&str]| {
+        let output = crate::utils::cargo_bin()
+            .args(["list", "out.zip", "--show-size"])
+            .args(password)
+            .current_dir(dir)
+            .assert()
+            .success();
+        String::from_utf8(output.get_output().stdout.clone()).unwrap()
+    };
+
+    let without_password = list(&[]);
+    assert!(
+        without_password
+            .lines()
+            .any(|line| line.contains("6.00   B") && line.ends_with("docs/in.txt")),
+        "{without_password}"
+    );
+
+    // The target of a symlink is encrypted
+    if cfg!(unix) {
+        assert!(
+            without_password.lines().any(|line| line.ends_with("docs/link")),
+            "{without_password}"
+        );
+        let with_password = list(&["--password", "pw"]);
+        assert!(with_password.contains("docs/link -> in.txt"), "{with_password}");
+    }
+}
+
 /// Compressing onto an existing directory name must fail and leave that
 /// directory and its contents intact, never delete it.
 #[test]
