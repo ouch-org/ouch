@@ -157,30 +157,21 @@ where
     let password = password.map(|p| p.to_owned());
 
     (0..archive.len()).map(move |idx| {
-        let zip_result = match password.clone() {
-            Some(password) => archive.by_index_decrypt(idx, &password),
-            None => archive.by_index(idx),
-        };
-
-        let mut file = match zip_result {
-            Ok(f) => f,
-            Err(e) => return Err(e.into()),
-        };
+        // The names and sizes are not encrypted, so they are read without the password
+        let file = archive.by_index_raw(idx)?;
 
         let path = match file.enclosed_name() {
             Some(path) => path,
             None => file.mangled_name()?,
         };
         let size = Some(file.size());
+        let is_dir = file.is_dir();
+        let is_symlink = file.unix_mode().is_some_and(|mode| mode & 0o170000 == 0o120000);
+        drop(file);
 
-        let file_type = if file.is_dir() {
+        let file_type = if is_dir {
             ListFileType::Directory
-        } else if let Some(target) = file
-            .unix_mode()
-            .filter(|mode| mode & 0o170000 == 0o120000)
-            .and_then(|_| read_symlink_target(&mut file).ok())
-            .map(|s| PathBuf::from(String::from_utf8_lossy(&s).into_owned()))
-        {
+        } else if is_symlink && let Some(target) = list_symlink_target(&mut archive, idx, password.as_deref()) {
             ListFileType::Symlink { target }
         } else {
             ListFileType::File
@@ -188,6 +179,21 @@ where
 
         Ok(FileInArchive { path, file_type, size })
     })
+}
+
+/// Target of the symlink at `idx`, `None` if it cannot be read (e.g. it is encrypted and there is no password)
+fn list_symlink_target<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    idx: usize,
+    password: Option<&[u8]>,
+) -> Option<PathBuf> {
+    let mut file = match password {
+        Some(password) => archive.by_index_decrypt(idx, password),
+        None => archive.by_index(idx),
+    }
+    .ok()?;
+    let target = read_symlink_target(&mut file).ok()?;
+    Some(PathBuf::from(String::from_utf8_lossy(&target).into_owned()))
 }
 
 /// Compresses the archives given by `input_filenames` into the file given previously to `writer`.
