@@ -835,6 +835,87 @@ fn special_files_are_skipped_when_compressing() {
     }
 }
 
+/// Without --follow-symlinks, compressing must store symlinks without opening their targets
+/// (opening a FIFO target blocks forever, and resolving a link to the output archive skips it).
+#[cfg(unix)]
+#[test]
+fn symlinks_are_not_opened_when_compressing() {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt, time::Duration};
+
+    for ext in MainDirectoryExtension::iter() {
+        eprintln!("ext = {ext}");
+
+        let (_tempdir, dir) = testdir().unwrap();
+        let input = dir.join("input");
+        let output = dir.join("output");
+        let archive_name = format!("archive.{ext}");
+        let archive = dir.join(&archive_name);
+
+        fs::create_dir_all(&input).unwrap();
+        fs::create_dir_all(&output).unwrap();
+
+        let fifo = CString::new(dir.join("fifo").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+
+        let fifo_target = PathBuf::from("../fifo");
+        let self_target = PathBuf::from(format!("../{archive_name}"));
+        fs::os::unix::fs::symlink(&fifo_target, input.join("fifo_link")).unwrap();
+        fs::os::unix::fs::symlink(&self_target, input.join("self_link")).unwrap();
+
+        crate::utils::cargo_bin()
+            .timeout(Duration::from_secs(5))
+            .args(["compress"])
+            .arg(&input)
+            .arg(&archive)
+            .assert()
+            .success();
+
+        crate::utils::cargo_bin()
+            .args(["decompress"])
+            .arg(&archive)
+            .arg("-d")
+            .arg(&output)
+            .assert()
+            .success();
+
+        assert_eq!(fs::read_link(output.join("input/fifo_link")).unwrap(), fifo_target);
+        assert_eq!(fs::read_link(output.join("input/self_link")).unwrap(), self_target);
+
+        // With --follow-symlinks, a symlink pointing to the output archive must still be skipped
+        let follow_input = dir.join("follow_input");
+        let follow_output = dir.join("follow_output");
+        let follow_archive_name = format!("follow.{ext}");
+        let follow_archive = dir.join(&follow_archive_name);
+        fs::create_dir_all(&follow_input).unwrap();
+        fs::create_dir_all(&follow_output).unwrap();
+        fs::write(follow_input.join("file.txt"), "hello").unwrap();
+        fs::os::unix::fs::symlink(format!("../{follow_archive_name}"), follow_input.join("self_link")).unwrap();
+
+        crate::utils::cargo_bin()
+            .env("OUCH_NO_SANDBOX", "1")
+            .timeout(Duration::from_secs(5))
+            .args(["compress", "--follow-symlinks"])
+            .arg(&follow_input)
+            .arg(&follow_archive)
+            .assert()
+            .success();
+
+        crate::utils::cargo_bin()
+            .args(["decompress"])
+            .arg(&follow_archive)
+            .arg("-d")
+            .arg(&follow_output)
+            .assert()
+            .success();
+
+        assert_eq!(
+            fs::read_to_string(follow_output.join("follow_input/file.txt")).unwrap(),
+            "hello"
+        );
+        assert!(fs::symlink_metadata(follow_output.join("follow_input/self_link")).is_err());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn broken_symlink_error_when_compressing_with_follow_symlinks() {
