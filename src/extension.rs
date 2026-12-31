@@ -308,6 +308,20 @@ pub fn flatten_compression_formats(extensions: &[Extension]) -> Vec<CompressionF
         .collect()
 }
 
+/// Returns the remaining compression formats when the input formats are a strict prefix of the
+/// output formats, such as `[Tar]` and `[Tar, Zstd]` -> `Some([Zstd])`.
+pub fn strip_matching_format_prefix(
+    input_formats: &[CompressionFormat],
+    output_formats: &[CompressionFormat],
+) -> Option<Vec<CompressionFormat>> {
+    if input_formats.is_empty() || input_formats.len() >= output_formats.len() {
+        return None;
+    }
+    output_formats
+        .strip_prefix(input_formats)
+        .map(|remaining| remaining.to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -405,5 +419,22 @@ mod tests {
     fn test_extension_parsing_with_multiple_archive_formats() {
         assert!(separate_known_extensions_from_name("file.tar.zip".as_ref()).is_err());
         assert!(separate_known_extensions_from_name("file.7z.zst.zip.lz4".as_ref()).is_err());
+    }
+
+    #[test]
+    fn test_strip_matching_format_prefix() {
+        assert_eq!(strip_matching_format_prefix(&[Tar], &[Tar, Zstd]), Some(vec![Zstd]));
+        assert_eq!(
+            strip_matching_format_prefix(&[Tar], &[Tar, Gzip, Xz]),
+            Some(vec![Gzip, Xz])
+        );
+        assert_eq!(
+            strip_matching_format_prefix(&[Tar, Gzip], &[Tar, Gzip, Xz]),
+            Some(vec![Xz])
+        );
+        assert_eq!(strip_matching_format_prefix(&[Tar], &[Tar]), None);
+        assert_eq!(strip_matching_format_prefix(&[], &[Tar, Zstd]), None);
+        assert_eq!(strip_matching_format_prefix(&[Tar], &[Zstd]), None);
+        assert_eq!(strip_matching_format_prefix(&[Tar, Gzip], &[Tar, Zstd]), None);
     }
 }

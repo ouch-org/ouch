@@ -20,15 +20,15 @@ use crate::{
     error::{Error, FinalError},
     extension::{
         self,
-        CompressionFormat::{Rar, SevenZip, Zip},
-        parse_format_flag, split_first_compression_format,
+        CompressionFormat::{self, Rar, SevenZip, Zip},
+        Extension, parse_format_flag, split_first_compression_format,
     },
     info, info_accessible,
     list::ListOptions,
     sandbox::{self, SandboxPolicy},
     utils::{
-        self, BytesFmt, FileVisibilityPolicy, NoQuotePathFmt, PathFmt, QuestionAction, canonicalize, colors::*,
-        file_size, is_path_stdin,
+        self, BytesFmt, Confirmation, FileVisibilityPolicy, NoQuotePathFmt, PathFmt, QuestionAction, canonicalize,
+        colors::*, file_size, is_path_stdin,
     },
     warning,
 };
@@ -51,6 +51,62 @@ fn warn_user_about_loading_sevenz_in_memory() {
         Careful, you might run out of RAM if the archive is too large!";
 
     eprintln!("{}[WARNING]{}: {SEVENZ_IN_MEMORY_LIMITATION_WARNING}", *ORANGE, *RESET);
+}
+
+/// When compressing a single file whose extension formats are a strict prefix of the inferred
+/// output formats (e.g. `foo.tar` -> `foo.tar.zst`), ask whether to apply only the remaining
+/// formats to avoid double-wrapping.
+fn resolve_matching_format_prefix(
+    input_path: &std::path::Path,
+    formats: Vec<Extension>,
+    question_policy: QuestionPolicy,
+) -> Result<Vec<Extension>> {
+    let Ok(input_extensions) = extension::extensions_from_path(input_path) else {
+        return Ok(formats);
+    };
+    let input_formats = extension::flatten_compression_formats(&input_extensions);
+    let output_formats = extension::flatten_compression_formats(&formats);
+    let Some(remaining) = extension::strip_matching_format_prefix(&input_formats, &output_formats) else {
+        return Ok(formats);
+    };
+
+    let format_chain = |chain: &[CompressionFormat]| {
+        chain
+            .iter()
+            .map(CompressionFormat::as_str)
+            .collect::<Vec<_>>()
+            .join(".")
+    };
+    let prefix = format_chain(&input_formats);
+    let full = format_chain(&output_formats);
+    let remaining_text = format_chain(&remaining);
+
+    let use_stripped = match question_policy {
+        QuestionPolicy::AlwaysYes => {
+            info_accessible!(
+                "Matching format prefix `{prefix}` detected; compressing {} with `--format {remaining_text}`",
+                PathFmt(input_path),
+            );
+            true
+        }
+        QuestionPolicy::AlwaysNo => false,
+        QuestionPolicy::Ask => {
+            warning!(
+                "{} already has the format `{prefix}`. Compressing with `{full}` will wrap it inside another `{prefix}` layer.",
+                PathFmt(input_path),
+            );
+            eprintln!(
+                "  To skip this prompt next time, pass `--format {remaining_text}` (or `--format {full}` to keep wrapping)."
+            );
+            Confirmation::new(&format!("Compress using only `{remaining_text}` instead?"), None).ask(None)?
+        }
+    };
+
+    if use_stripped {
+        Ok(remaining.into_iter().map(Extension::from_format).collect())
+    } else {
+        Ok(formats)
+    }
 }
 
 /// Convert the password from the command line into bytes, which is what the archive libraries take.
@@ -102,7 +158,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
             }
 
             // Formats from path extension, like "file.tar.gz.xz" -> vec![Tar, Gzip, Lzma]
-            let (formats_from_flag, formats) = match args.format {
+            let (formats_from_flag, mut formats) = match args.format {
                 Some(formats) => {
                     let parsed_formats = parse_format_flag(&formats)?;
                     (Some(formats), parsed_formats)
@@ -139,6 +195,10 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                         .detail("The output file is also one of the files to compress")
                         .into(),
                 );
+            }
+
+            if formats_from_flag.is_none() && files.len() == 1 && files[0].is_file() {
+                formats = resolve_matching_format_prefix(&files[0], formats, question_policy)?;
             }
 
             let password = password_bytes(password.as_deref())?;
