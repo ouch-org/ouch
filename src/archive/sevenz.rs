@@ -132,7 +132,7 @@ where
                 };
                 #[cfg(not(unix))]
                 let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&dest)?;
-                copy_limited_decompression_shared(reader, &mut file, &mut remaining)?;
+                copy_limited_decompression_shared(reader, &mut file, &mut remaining, Some(entry.size()))?;
 
                 use filetime_creation as ft;
                 dirs.note_refused(ft::set_file_handle_times(

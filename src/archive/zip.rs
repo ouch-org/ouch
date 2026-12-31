@@ -128,7 +128,8 @@ where
                 #[cfg(not(unix))]
                 let mut output_file = fs::OpenOptions::new().write(true).create_new(true).open(file_path)?;
                 {
-                    copy_limited_decompression_shared(&mut file, &mut output_file, &mut remaining)?;
+                    let size = Some(file.size());
+                    copy_limited_decompression_shared(&mut file, &mut output_file, &mut remaining, size)?;
                 }
                 dirs.note_refused(set_last_modified_time(&file, &output_file));
                 #[cfg(unix)]
