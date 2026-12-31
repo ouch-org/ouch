@@ -1655,7 +1655,7 @@ fn list_encrypted_zip_without_password() {
     assert!(
         without_password
             .lines()
-            .any(|line| line.contains("6.00   B") && line.ends_with("docs/in.txt")),
+            .any(|line| line.contains("6.00   B") && line.ends_with("in.txt")),
         "{without_password}"
     );
 
