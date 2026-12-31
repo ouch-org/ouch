@@ -5,7 +5,7 @@ use std::{
     cmp::Reverse,
     collections::HashMap,
     env,
-    io::{self, Read, Write},
+    io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{
         OnceLock,
@@ -352,6 +352,15 @@ pub fn copy_limited_decompression<R: Read, W: Write>(reader: R, writer: &mut W) 
     copy_limited_decompression_shared(reader, writer, &mut max_decompressed_bytes())
 }
 
+/// Like `io::copy` but with writes of up to 128 KiB instead of 8 KiB,
+/// because `io::copy` reads straight into the buffer of a `BufWriter`
+pub fn copy_buffered(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<u64> {
+    let mut writer = BufWriter::with_capacity(128 * 1024, writer);
+    let copied = io::copy(reader, &mut writer)?;
+    writer.flush()?;
+    Ok(copied)
+}
+
 /// Copies and subtracts the bytes from a limit that all entries of one archive share
 pub fn copy_limited_decompression_shared<R: Read, W: Write>(
     reader: R,
@@ -362,7 +371,7 @@ pub fn copy_limited_decompression_shared<R: Read, W: Write>(
         inner: reader,
         remaining: *remaining,
     };
-    let copied = io::copy(&mut limited, writer);
+    let copied = copy_buffered(&mut limited, writer);
     *remaining = limited.remaining;
     copied
 }
