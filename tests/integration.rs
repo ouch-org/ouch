@@ -3763,3 +3763,138 @@ fn sevenz_stores_empty_files_without_a_stream() {
         assert_eq!(entry.name() == "d/full", entry.has_stream());
     }
 }
+
+fn list_tar_zst_entries(path: &Path) -> Vec<String> {
+    let file = fs::File::open(path).unwrap();
+    let decoder = zstd::stream::read::Decoder::new(file).unwrap();
+    let mut archive = tar::Archive::new(decoder);
+    archive
+        .entries()
+        .unwrap()
+        .map(|entry| entry.unwrap().path().unwrap().to_string_lossy().into_owned())
+        .collect()
+}
+
+fn create_sample_tar(dir: &Path, name: &str) {
+    fs::write(dir.join("hello.txt"), "hello world").unwrap();
+    crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["compress", "hello.txt", name, "--yes"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn compress_tar_to_tar_zst_yes_avoids_double_wrapping() {
+    let (_tempdir, dir) = testdir().unwrap();
+    create_sample_tar(dir, "foo.tar");
+
+    crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["compress", "foo.tar", "foo.tar.zst", "--yes"])
+        .assert()
+        .success();
+
+    assert_eq!(list_tar_zst_entries(&dir.join("foo.tar.zst")), vec!["hello.txt"]);
+}
+
+#[test]
+fn compress_tar_to_tar_zst_prompt_yes_avoids_double_wrapping() {
+    let (_tempdir, dir) = testdir().unwrap();
+    create_sample_tar(dir, "foo.tar");
+
+    let output = crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["compress", "foo.tar", "foo.tar.zst"])
+        .write_stdin("y\n")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--format zst"),
+        "expected prompt to mention --format zst, got:\n{stderr}"
+    );
+    assert_eq!(list_tar_zst_entries(&dir.join("foo.tar.zst")), vec!["hello.txt"]);
+}
+
+#[test]
+fn compress_tar_to_tar_zst_prompt_no_and_flag_no_keep_double_wrapping() {
+    let (_tempdir, dir) = testdir().unwrap();
+    create_sample_tar(dir, "foo.tar");
+
+    crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["compress", "foo.tar", "from-prompt.tar.zst"])
+        .write_stdin("n\n")
+        .assert()
+        .success();
+    assert_eq!(list_tar_zst_entries(&dir.join("from-prompt.tar.zst")), vec!["foo.tar"]);
+
+    crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["compress", "foo.tar", "from-flag.tar.zst", "--no"])
+        .assert()
+        .success();
+    assert_eq!(list_tar_zst_entries(&dir.join("from-flag.tar.zst")), vec!["foo.tar"]);
+}
+
+#[test]
+fn compress_tar_to_tar_zst_dev_null_stdin_fails_without_output() {
+    use std::process::Stdio;
+
+    let (_tempdir, dir) = testdir().unwrap();
+    create_sample_tar(dir, "foo.tar");
+
+    let status = crate::utils::cargo_bin_command()
+        .current_dir(dir)
+        .args(["compress", "foo.tar", "foo.tar.zst"])
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success(), "expected non-zero exit when stdin is /dev/null");
+    assert!(
+        !dir.join("foo.tar.zst").exists(),
+        "output file should not be created when prompt fails"
+    );
+}
+
+#[test]
+fn compress_tar_to_tar_zst_explicit_format_flag_does_not_prompt() {
+    use std::process::Stdio;
+
+    let (_tempdir, dir) = testdir().unwrap();
+    create_sample_tar(dir, "foo.tar");
+
+    let status = crate::utils::cargo_bin_command()
+        .current_dir(dir)
+        .args(["compress", "foo.tar", "foo.tar.zst", "--format", "tar.zst"])
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "explicit --format should not prompt");
+    assert_eq!(list_tar_zst_entries(&dir.join("foo.tar.zst")), vec!["foo.tar"]);
+}
+
+#[test]
+fn compress_tar_dir_to_tar_zst_does_not_prompt() {
+    use std::process::Stdio;
+
+    let (_tempdir, dir) = testdir().unwrap();
+    fs::create_dir(dir.join("foo.tar")).unwrap();
+    fs::write(dir.join("foo.tar/hello.txt"), "hello").unwrap();
+
+    let status = crate::utils::cargo_bin_command()
+        .current_dir(dir)
+        .args(["compress", "foo.tar", "foo.tar.zst"])
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "directory named foo.tar should not prompt");
+    assert_eq!(
+        list_tar_zst_entries(&dir.join("foo.tar.zst")),
+        vec!["foo.tar", "foo.tar/hello.txt"]
+    );
+}
