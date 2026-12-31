@@ -18,7 +18,7 @@ use crate::{
     info, info_accessible,
     non_archive::lz4::MultiFrameLz4Decoder,
     utils::{
-        BytesFmt, LZMA_MEMLIMIT_KB, LimitedReader, MultiVolumeReader, PathFmt, ask_extraction_conflict,
+        BytesFmt, LZMA_MEMLIMIT_KB, LimitedReader, MultiVolumeReader, PathFmt, ask_extraction_conflict, copy_buffered,
         copy_limited_decompression, file_size,
         io::{ReadSeek, lock_and_flush_output_stdio},
         is_path_stdin, resolve_path_conflict, set_permission_mode, split_7z_volumes, user_wants_to_continue,
@@ -279,7 +279,7 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
                 .write(true)
                 .create_new(true)
                 .open(&final_output_path)?;
-            io::copy(&mut reader, &mut writer)?;
+            copy_buffered(&mut reader, &mut writer)?;
             ControlFlow::Continue(DecompressionSummary::NonArchive {
                 output_path: final_output_path,
             })

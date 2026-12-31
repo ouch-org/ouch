@@ -2,7 +2,7 @@
 
 use std::{
     fmt::Display,
-    io::{BufWriter, Read, Seek, Write},
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
@@ -117,7 +117,7 @@ where
                 }
 
                 #[cfg(unix)]
-                let file = {
+                let mut file = {
                     use fs_err::os::unix::fs::OpenOptionsExt;
 
                     use crate::utils::sanitize_archive_mode;
@@ -131,13 +131,12 @@ where
                         .open(&dest)?
                 };
                 #[cfg(not(unix))]
-                let file = fs::OpenOptions::new().write(true).create_new(true).open(&dest)?;
-                let mut writer = BufWriter::new(file);
-                copy_limited_decompression_shared(reader, &mut writer, &mut remaining)?;
+                let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&dest)?;
+                copy_limited_decompression_shared(reader, &mut file, &mut remaining)?;
 
                 use filetime_creation as ft;
                 dirs.note_refused(ft::set_file_handle_times(
-                    writer.get_ref().file(),
+                    file.file(),
                     // A time the archive does not store is left unchanged
                     entry
                         .has_access_date
