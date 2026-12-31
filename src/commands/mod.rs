@@ -537,7 +537,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 .iter()
                 .map(|f| extension::flatten_compression_formats(f))
                 .collect();
-            // Open RAR spill tempfiles up front so unrar can read from them under the sandbox.
+            // Open RAR spill tempfiles up front so rars can read from them under the sandbox.
             // The archive format sits at the front so match there not at the end.
             let needs_spill = |formats: &[extension::CompressionFormat]| {
                 formats.len() > 1 && matches!(formats.first(), Some(extension::CompressionFormat::Rar))
@@ -575,7 +575,7 @@ pub fn run(args: CliArgs, question_policy: QuestionPolicy, file_visibility_polic
                 }
                 if let Some(spill_dir) = &rar_spill_dir {
                     let canon = sandbox::canonicalize_for_sandbox(spill_dir.path());
-                    // unrar reopens the spill files by path
+                    // rars reopens the spill files by path
                     policy.allow_read(canon.clone());
                     // each NamedTempFile unlinks its spill file on drop
                     policy.allow_remove_in(canon.clone());

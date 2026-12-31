@@ -256,8 +256,8 @@ impl From<zip::result::ZipError> for Error {
 }
 
 #[cfg(feature = "unrar")]
-impl From<unrar::error::UnrarError> for Error {
-    fn from(err: unrar::error::UnrarError) -> Self {
+impl From<rars::Error> for Error {
+    fn from(err: rars::Error) -> Self {
         Self::Custom {
             reason: FinalError::with_title("Unexpected error in rar archive").detail(err.to_string()),
         }

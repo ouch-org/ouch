@@ -13,7 +13,7 @@ use crate::{
     utils::PathFmt,
 };
 
-/// The next volumes of a rar input, unrar opens them by name inside the sandbox
+/// The next volumes of a rar input, rars opens them by path inside the sandbox
 pub fn rar_volumes(path: &Path) -> Vec<PathBuf> {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return Vec::new();
@@ -25,7 +25,7 @@ pub fn rar_volumes(path: &Path) -> Vec<PathBuf> {
         return Vec::new();
     };
     let extension = &name[stem.len()..];
-    // unrar names new style volumes x.part1.rar, x.part2.rar and keeps leading zeros
+    // RAR names new style volumes x.part1.rar, x.part2.rar and keeps leading zeros
     let base = stem.trim_end_matches(|c: char| c.is_ascii_digit());
     let number = &stem[base.len()..];
     let new_style = (!number.is_empty() && base.to_ascii_lowercase().ends_with(".part")).then_some((base, number));
@@ -34,7 +34,7 @@ pub fn rar_volumes(path: &Path) -> Vec<PathBuf> {
             let next = number.parse::<usize>().ok()? + index + 1;
             Some(format!("{base}{next:0width$}{extension}", width = number.len()))
         }
-        // unrar names RAR4 volumes x.rar, x.r00, x.r01 and so on
+        // RAR names RAR4 volumes x.rar, x.r00, x.r01 and so on
         None => {
             let letter = char::from(extension.as_bytes()[1] + u8::try_from(index / 100).ok()?);
             Some(format!("{stem}.{letter}{:02}", index % 100))

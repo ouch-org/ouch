@@ -135,8 +135,7 @@ Output:
 
 ✓³: Due to RAR's restrictive license, only decompression and listing can be supported.
 
-If you wish to exclude non-free code from your build, you can disable RAR support
-by building without the `unrar` feature.
+You can disable RAR support by building without the `unrar` feature.
 
 Aliases for these formats are also supported:
 - `tar`: `tgz`, `tbz`, `tbz2`, `tlz4`, `txz`, `tlzma`, `tsz`, `tzst`, `tlz`, `cbt`
