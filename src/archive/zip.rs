@@ -30,6 +30,22 @@ use crate::{
     warning,
 };
 
+// The zip crate treats backslashes as separators even for files written on Unix.
+fn entry_path<R: Read>(file: &ZipFile<'_, R>) -> Option<PathBuf> {
+    let enclosed = file.enclosed_name()?;
+    if cfg!(unix) && file.system() == zip::System::Unix && file.name_raw().contains(&b'\\') {
+        let name = file.name().ok()?;
+        let path = Path::new(name.as_ref());
+        if path
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return Some(path.to_owned());
+        }
+    }
+    Some(enclosed)
+}
+
 /// Unpacks the archive given by `archive` into the folder given by `output_folder`.
 /// Assumes that output_folder is empty
 pub fn unpack_archive<R>(
@@ -52,8 +68,8 @@ where
             Some(password) => archive.by_index_decrypt(idx, password)?,
             None => archive.by_index(idx)?,
         };
-        let relpath = match file.enclosed_name() {
-            Some(path) => path.to_owned(),
+        let relpath = match entry_path(&file) {
+            Some(path) => path,
             None => {
                 let name = file.name().unwrap_or_else(|_| String::from_utf8_lossy(file.name_raw()));
                 warning!("skipping entry {} with unsafe name: {}", idx, name);
@@ -160,7 +176,7 @@ where
         // The names and sizes are not encrypted, so they are read without the password
         let file = archive.by_index_raw(idx)?;
 
-        let path = match file.enclosed_name() {
+        let path = match entry_path(&file) {
             Some(path) => path,
             None => file.mangled_name()?,
         };

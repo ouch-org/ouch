@@ -3763,3 +3763,42 @@ fn sevenz_stores_empty_files_without_a_stream() {
         assert_eq!(entry.name() == "d/full", entry.has_stream());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn zip_preserves_distinct_unix_names() -> Result<()> {
+    let (_tempdir, dir) = testdir()?;
+    let archive = dir.join("a.zip");
+    fs::create_dir_all(dir.join("src/back"))?;
+    fs::write(dir.join(r"src/back\slash.txt"), "literal")?;
+    fs::write(dir.join("src/back/slash.txt"), "nested")?;
+
+    ouch!("compress", dir.join("src"), &archive);
+    let listing = ouch!("list", &archive);
+    let names = String::from_utf8_lossy(&listing.stdout);
+    assert!(names.contains(r"src/back\slash.txt"));
+    assert!(names.contains("src/back/slash.txt"));
+
+    ouch!("decompress", &archive, "-d", dir.join("out"));
+    assert_eq!(fs::read_to_string(dir.join(r"out/src/back\slash.txt"))?, "literal");
+    assert_eq!(fs::read_to_string(dir.join("out/src/back/slash.txt"))?, "nested");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn zip_keeps_dos_backslash_separators() -> Result<()> {
+    let (_tempdir, dir) = testdir()?;
+    let archive = dir.join("dos.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&archive)?);
+    let options = zip::write::SimpleFileOptions::default().system(zip::System::Dos);
+    zip.start_file(r"src\file.txt", options)?;
+    zip.write_all(b"nested")?;
+    zip.finish()?;
+
+    let listing = ouch!("list", &archive);
+    assert!(String::from_utf8_lossy(&listing.stdout).contains("src/file.txt"));
+    ouch!("decompress", &archive, "-d", dir.join("out"));
+    assert_eq!(fs::read_to_string(dir.join("out/src/file.txt"))?, "nested");
+    Ok(())
+}
