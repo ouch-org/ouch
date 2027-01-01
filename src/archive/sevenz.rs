@@ -1,25 +1,27 @@
 //! SevenZip archive format compress function
 
 use std::{
-    io::{BufWriter, Read, Seek, Write},
+    fmt::Display,
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
 use bstr::ByteSlice;
 use fs_err as fs;
-use fs_err::PathExt;
 use same_file::Handle;
 use sevenz_rust2::ArchiveEntry;
 
+use super::zip::{read_symlink_target, symlink_target_from_bytes};
 use crate::{
     QuestionPolicy, Result,
     error::{Error, FinalError},
     info,
     list::{FileInArchive, ListFileType},
     utils::{
-        BytesFmt, FileVisibilityPolicy, PathFmt, cd_into_same_dir_as, copy_limited_decompression,
-        ensure_parent_dir_exists, is_same_file_as_output, resolve_extraction_conflict, validate_dest_inside_root,
-        validate_entry_path,
+        BytesFmt, CreatedDirs, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, cd_into_same_dir_as,
+        copy_limited_decompression_shared, create_symlink, is_same_file_as_output, max_decompressed_bytes,
+        resolve_extraction_conflict, validate_dest_inside_root, validate_entry_path, validate_symlink_target,
+        warn_skipping_special_file,
     },
     warning,
 };
@@ -36,9 +38,12 @@ where
     let mut files_unpacked = 0;
     // The closure cannot return an ouch error so it is carried out here.
     let mut conflict_error = None;
+    // The limit counts the output of all entries together
+    let mut remaining = max_decompressed_bytes();
+    let mut dirs = CreatedDirs::new(output_path);
 
-    let entry_extract_fn =
-        |entry: &ArchiveEntry, reader: &mut dyn Read, path: &PathBuf| -> Result<bool, sevenz_rust2::Error> {
+    let mut entry_extract_fn =
+        |entry: &ArchiveEntry, reader: &mut dyn Read, _path: &PathBuf| -> Result<bool, sevenz_rust2::Error> {
             // Manually handle writing all files from 7z archive (the library defaults ignore empty files)
 
             let name_as_path = Path::new(entry.name());
@@ -46,6 +51,7 @@ where
                 Ok(p) => p,
                 Err(e) => {
                     warning!("skipping unsafe 7z entry {}: {}", PathFmt(name_as_path), e);
+                    crate::utils::mark_entry_unextracted();
                     return Ok(true);
                 }
             };
@@ -53,16 +59,31 @@ where
 
             if let Err(e) = validate_dest_inside_root(output_path, &file_path) {
                 warning!("skipping 7z entry {}: {}", PathFmt(&file_path), e);
+                crate::utils::mark_entry_unextracted();
                 return Ok(true);
             }
 
             if entry.is_directory() {
-                info!("File {} extracted to {}", entry.name(), PathFmt(&file_path));
-                if !path.fs_err_try_exists()? {
-                    fs::create_dir_all(path)?;
+                info!("Directory {} created", PathFmt(&file_path));
+                let mtime = entry.has_last_modified_date.then(|| entry.last_modified_date().into());
+                let mode = unix_mode(entry).filter(|mode| mode & 0o170000 == 0o040000);
+                if let Err(err) = dirs.create(&file_path, mode, mtime) {
+                    conflict_error = Some(err);
+                    return Ok(false);
                 }
             } else {
-                let dest = match resolve_extraction_conflict(path, question_policy) {
+                let symlink_target = match unix_mode(entry).is_some_and(|mode| mode & 0o170000 == 0o120000) {
+                    true => Some(symlink_target_from_bytes(&read_symlink_target(&mut *reader)?)),
+                    false => None,
+                };
+                // Checked before an old file is replaced
+                if let Some(target) = &symlink_target
+                    && validate_symlink_target(&safe_relpath, target).is_err()
+                {
+                    return skip_symlink(&file_path, "it leads out of the output folder");
+                }
+
+                let dest = match resolve_extraction_conflict(&file_path, question_policy) {
                     Ok(Some(dest)) => dest,
                     Ok(None) => return Ok(true),
                     Err(err) => {
@@ -73,39 +94,83 @@ where
 
                 info!("extracted ({}) {}", BytesFmt(entry.size()), PathFmt(&dest));
 
-                ensure_parent_dir_exists(&dest)?;
+                if let Err(err) = dirs.create(dest.parent().unwrap_or(output_path), None, None) {
+                    conflict_error = Some(err);
+                    return Ok(false);
+                }
 
-                let file = fs::File::create(&dest)?;
-                let mut writer = BufWriter::new(file);
-                copy_limited_decompression(reader, &mut writer)?;
+                let dest = match canonical_dest_inside_root(output_path, &dest) {
+                    Ok(dest) => dest,
+                    Err(err) => {
+                        conflict_error = Some(err);
+                        return Ok(false);
+                    }
+                };
+
+                if let Some(target) = symlink_target {
+                    // Windows and drives like exFAT can refuse links
+                    if let Err(err) = create_symlink(&target, &dest) {
+                        return skip_symlink(&dest, err);
+                    }
+                    files_unpacked += 1;
+                    return Ok(true);
+                }
+
+                #[cfg(unix)]
+                let mut file = {
+                    use fs_err::os::unix::fs::OpenOptionsExt;
+
+                    use crate::utils::sanitize_archive_mode;
+
+                    // Only the mode of a regular file is used
+                    let mode = unix_mode(entry).filter(|mode| mode & 0o170000 == 0o100000);
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(mode.map_or(0o666, sanitize_archive_mode))
+                        .open(&dest)?
+                };
+                #[cfg(not(unix))]
+                let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&dest)?;
+                copy_limited_decompression_shared(reader, &mut file, &mut remaining)?;
 
                 use filetime_creation as ft;
-                // Surface mtime-set failures as warnings so users know timestamps weren't preserved
-                if let Err(e) = ft::set_file_handle_times(
-                    writer.get_ref().file(),
-                    Some(ft::FileTime::from_system_time(entry.access_date().into())),
-                    Some(ft::FileTime::from_system_time(entry.last_modified_date().into())),
-                    Some(ft::FileTime::from_system_time(entry.creation_date().into())),
-                ) {
-                    warning!("could not set timestamps on {}: {e}", PathFmt(&dest));
-                }
+                dirs.note_refused(ft::set_file_handle_times(
+                    file.file(),
+                    // A time the archive does not store is left unchanged
+                    entry
+                        .has_access_date
+                        .then(|| ft::FileTime::from_system_time(entry.access_date().into())),
+                    entry
+                        .has_last_modified_date
+                        .then(|| ft::FileTime::from_system_time(entry.last_modified_date().into())),
+                    entry
+                        .has_creation_date
+                        .then(|| ft::FileTime::from_system_time(entry.creation_date().into())),
+                ));
             }
 
             files_unpacked += 1;
             Ok(true) // Always proceed
         };
 
-    let result = match password {
-        Some(password) => sevenz_rust2::decompress_with_extract_fn_and_password(
-            reader,
-            output_path,
-            sevenz_rust2::Password::from(password.to_str().map_err(|err| Error::InvalidPassword {
-                reason: err.to_string(),
-            })?),
-            entry_extract_fn,
-        ),
-        None => sevenz_rust2::decompress_with_extract_fn(reader, output_path, entry_extract_fn),
+    let password = match password {
+        Some(password) => sevenz_rust2::Password::from(password.to_str().map_err(|err| Error::InvalidPassword {
+            reason: err.to_string(),
+        })?),
+        None => sevenz_rust2::Password::empty(),
     };
+    // The cap limits header and dictionary memory and keeps LZMA2 on one thread that does not buffer whole work units
+    let mut archive = sevenz_rust2::ArchiveReader::new_with_memory_limit(reader, password, 4 * 1024 * 1024)?;
+    let result = archive.for_each_entries(|entry, reader| {
+        let path = output_path.join(entry.name());
+        // A folder entry . is the output folder and an old link in the place of an entry is handled like in tar and zip
+        if !(entry.is_directory() && path == output_path) && !path.is_symlink() {
+            // Refuses unsafe names and links in the path
+            sevenz_rust2::safe_join(output_path, entry.name())?;
+        }
+        entry_extract_fn(entry, reader, &path)
+    });
 
     // Report the prompt failure instead of the library error it caused.
     if let Some(err) = conflict_error {
@@ -113,18 +178,40 @@ where
     }
     result?;
 
+    dirs.apply();
     Ok(files_unpacked)
 }
 
+/// Leave out a symlink and go on with the next entry
+fn skip_symlink(path: &Path, reason: impl Display) -> Result<bool, sevenz_rust2::Error> {
+    warning!("skipping symlink {}: {reason}", PathFmt(path));
+    crate::utils::mark_entry_unextracted();
+    Ok(true)
+}
+
+/// Unix mode that 7-Zip keeps in the high bits of the attributes
+fn unix_mode(entry: &ArchiveEntry) -> Option<u32> {
+    let attributes = entry.windows_attributes;
+    (entry.has_windows_attributes && attributes & 0x8000 != 0).then_some(attributes >> 16)
+}
+
 /// List contents of `archive_path`, returning a vector of archive entries
-pub fn list_archive<R>(reader: R, password: Option<&[u8]>) -> Result<impl Iterator<Item = Result<FileInArchive>>>
+pub fn list_archive<R>(mut reader: R, password: Option<&[u8]>) -> Result<impl Iterator<Item = Result<FileInArchive>>>
 where
     R: Read + Seek,
 {
-    let mut files = Vec::new();
+    let password = match password {
+        Some(password) => sevenz_rust2::Password::from(password.to_str().map_err(|err| Error::InvalidPassword {
+            reason: err.to_string(),
+        })?),
+        None => sevenz_rust2::Password::empty(),
+    };
+    // The headers hold every entry so nothing is decompressed or written
+    // A small crafted file can hold a huge header and 1 GiB is enough for millions of entries
+    let archive = sevenz_rust2::Archive::read_with_memory_limit(&mut reader, &password, 1024 * 1024)?;
 
-    let entry_extract_fn = |entry: &ArchiveEntry, _: &mut dyn Read, _: &PathBuf| {
-        files.push(Ok(FileInArchive {
+    let files = archive.files.into_iter().map(|entry| {
+        Ok(FileInArchive {
             path: entry.name().into(),
             file_type: if entry.is_directory() {
                 ListFileType::Directory
@@ -132,31 +219,9 @@ where
                 ListFileType::File
             },
             size: Some(entry.size()),
-        }));
-        Ok(true)
-    };
-
-    match password {
-        Some(password) => {
-            let password = match password.to_str() {
-                Ok(p) => p,
-                Err(err) => {
-                    return Err(Error::InvalidPassword {
-                        reason: err.to_string(),
-                    });
-                }
-            };
-            sevenz_rust2::decompress_with_extract_fn_and_password(
-                reader,
-                ".",
-                sevenz_rust2::Password::from(password),
-                entry_extract_fn,
-            )?;
-        }
-        None => sevenz_rust2::decompress_with_extract_fn(reader, ".", entry_extract_fn)?,
-    }
-
-    Ok(files.into_iter())
+        })
+    });
+    Ok(files.collect::<Vec<_>>().into_iter())
 }
 
 pub fn build_archive<W>(
@@ -164,51 +229,94 @@ pub fn build_archive<W>(
     output_path: &Path,
     writer: W,
     file_visibility_policy: FileVisibilityPolicy,
+    password: Option<&[u8]>,
 ) -> Result<W>
 where
     W: Write + Seek,
 {
     let mut writer = sevenz_rust2::ArchiveWriter::new(writer)?;
+    let mut names = std::collections::HashSet::new();
+    if let Some(password) = password {
+        let password = password.to_str().map_err(|err| Error::InvalidPassword {
+            reason: err.to_string(),
+        })?;
+        // The header with the file names is encrypted too
+        writer.set_content_methods(vec![
+            sevenz_rust2::encoder_options::AesEncoderOptions::new(password.into()).into(),
+            sevenz_rust2::EncoderMethod::LZMA2.into(),
+        ]);
+    }
     let output_handle = Handle::from_path(output_path);
 
-    for filename in files {
-        let previous_location = cd_into_same_dir_as(filename)?;
+    for explicit_path in files {
+        let previous_location = cd_into_same_dir_as(explicit_path)?;
         let _cwd_guard = crate::utils::CwdGuard::new(previous_location);
 
         // Unwrap safety:
         //   paths should be canonicalized by now, and the root directory rejected.
-        let filename = filename.file_name().unwrap();
+        let filename = explicit_path.file_name().unwrap();
 
-        for entry in file_visibility_policy.build_walker(filename) {
-            let entry = entry?;
-            let path = entry.path();
+        for entry in file_visibility_policy.workaround_build_walker_or_broken_link_path(explicit_path, filename) {
+            let path = &entry?;
 
-            // Avoid compressing the output file into itself
-            if let Ok(handle) = output_handle.as_ref()
+            let metadata = match file_visibility_policy.follow_symlinks {
+                true => path.metadata()?,
+                false => path.symlink_metadata()?,
+            };
+
+            // 7z stores files, directories and symlinks only, and opening a fifo blocks, so leave
+            // special files out before anything opens the path
+            if !metadata.is_file() && !metadata.is_dir() && !metadata.is_symlink() {
+                warn_skipping_special_file(path);
+                continue;
+            }
+
+            // Avoid compressing the output file into itself, this would open the target of a symlink
+            if !metadata.is_symlink()
+                && let Ok(handle) = output_handle.as_ref()
                 && is_same_file_as_output(path, handle)
             {
                 warning!("Cannot compress {} into itself, skipping", PathFmt(output_path));
                 continue;
             }
 
-            info!("Compressing {}", PathFmt(path));
+            // Only equal entries can have the same name here
+            if !names.insert(path.to_path_buf()) {
+                continue;
+            }
 
-            // use metadata instead of symlink_metadata, 7z doesn't support symlinks
-            let metadata = path.metadata()?;
+            info!("Compressing {}", PathFmt(path));
 
             let entry_name = path.to_str().ok_or_else(|| {
                 FinalError::with_title("7z requires that all entry names are valid UTF-8")
                     .detail(format!("File {} has a non-UTF-8 name", PathFmt(path)))
             })?;
 
-            let entry = sevenz_rust2::ArchiveEntry::from_path(path, entry_name.to_owned());
-            let entry_data = if metadata.is_dir() {
-                None
-            } else {
-                Some(fs::File::open(path)?)
+            if metadata.is_symlink() {
+                // 7z uses forward slashes on every platform
+                let separator = std::path::MAIN_SEPARATOR_STR;
+                let mut entry = ArchiveEntry::new_file(&entry_name.replace(separator, "/"));
+                // Like in 7-Zip and bsdtar the mode marks a symlink and the data is its target
+                entry.has_windows_attributes = true;
+                entry.windows_attributes = 0x20 | 0x8000 | (0o120777 << 16);
+                let target = path.read_link()?.as_os_str().as_encoded_bytes().replace(separator, "/");
+                writer.push_archive_entry(entry, Some(target.as_slice()))?;
+                continue;
+            }
+
+            let entry = ArchiveEntry::from_path(path, entry_name.to_owned());
+            let entry_data = match metadata.is_dir() {
+                true => None,
+                false => Some(fs::File::open(path)?),
             };
 
-            writer.push_archive_entry::<fs::File>(entry, entry_data)?;
+            use std::io::{BufRead, BufReader};
+            // The library takes an entry without data without a reader and stores no data stream for it
+            let entry_data = match entry_data.map(BufReader::new) {
+                Some(mut data) => (!data.fill_buf()?.is_empty()).then_some(data),
+                None => None,
+            };
+            writer.push_archive_entry(entry, entry_data)?;
         }
     }
 

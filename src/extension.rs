@@ -1,21 +1,25 @@
 //! Our representation of all the supported compression formats.
 
-use std::{fmt, path::Path};
+use std::{
+    ffi::{OsStr, OsString},
+    fmt,
+    path::{Path, PathBuf},
+};
 
 use CompressionFormat::*;
 use bstr::ByteSlice;
 
 use crate::{
     error::{Error, FinalError, Result},
-    utils::PathFmt,
+    utils::{PathFmt, append_ascii_suffix_to_os_str},
     warning,
 };
 
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "tar",
     "zip",
-    "bz",
     "bz2",
+    "bz3",
     "gz",
     "lz4",
     "xz",
@@ -34,9 +38,9 @@ pub const SUPPORTED_ALIASES: &[&str] = &[
 ];
 
 #[cfg(not(feature = "unrar"))]
-pub const PRETTY_SUPPORTED_EXTENSIONS: &str = "tar, zip, bz, bz2, bz3, gz, lz4, xz, lzma, lz, sz, zst, 7z";
+pub const PRETTY_SUPPORTED_EXTENSIONS: &str = "tar, zip, bz2, bz3, gz, lz4, xz, lzma, lz, sz, zst, 7z";
 #[cfg(feature = "unrar")]
-pub const PRETTY_SUPPORTED_EXTENSIONS: &str = "tar, zip, bz, bz2, bz3, gz, lz4, xz, lzma, lz, sz, zst, rar, 7z";
+pub const PRETTY_SUPPORTED_EXTENSIONS: &str = "tar, zip, bz2, bz3, gz, lz4, xz, lzma, lz, sz, zst, rar, 7z";
 
 pub const PRETTY_SUPPORTED_ALIASES: &str = "tgz, tbz, tlz4, txz, tlzma, tsz, tzst, tlz, cbt, cbz, epub, cb7, cbr";
 
@@ -91,7 +95,7 @@ impl fmt::Display for Extension {
 pub enum CompressionFormat {
     /// .gz
     Gzip,
-    /// .bz .bz2
+    /// .bz2
     Bzip,
     /// .bz3
     Bzip3,
@@ -136,7 +140,7 @@ impl CompressionFormat {
             SevenZip => "7z",
             Brotli => "br",
             Gzip => "gz",
-            Bzip => "bz",
+            Bzip => "bz2",
             Bzip3 => "bz3",
             Lz4 => "lz4",
             Xz => "xz",
@@ -149,7 +153,7 @@ impl CompressionFormat {
 }
 
 fn slice_to_extension(ext: &[u8]) -> Option<Extension> {
-    let formats: &[CompressionFormat] = match ext {
+    let formats: &[CompressionFormat] = match ext.to_ascii_lowercase().as_slice() {
         b"tar" | b"cbt" => [Tar].as_slice(),
         b"tgz" => [Tar, Gzip].as_slice(),
         b"tbz" | b"tbz2" => [Tar, Bzip].as_slice(),
@@ -161,7 +165,7 @@ fn slice_to_extension(ext: &[u8]) -> Option<Extension> {
         b"tsz" => [Tar, Snappy].as_slice(),
         b"tzst" => [Tar, Zstd].as_slice(),
         b"zip" | b"cbz" | b"epub" => [Zip].as_slice(),
-        b"bz" | b"bz2" => [Bzip].as_slice(),
+        b"bz2" => [Bzip].as_slice(),
         b"bz3" => [Bzip3].as_slice(),
         b"gz" => [Gzip].as_slice(),
         b"lz4" => [Lz4].as_slice(),
@@ -186,6 +190,22 @@ fn split_extension_at_end(name: &[u8]) -> Option<(&[u8], Extension)> {
     }
     let ext = slice_to_extension(ext)?;
     Some((new_name, ext))
+}
+
+/// Output name for `--format`, always different from the input name to never collide with the input.
+pub fn output_name_for_format(file_name: &OsStr, format: &[Extension]) -> OsString {
+    let mut name = file_name;
+    for _ in flatten_compression_formats(format) {
+        let stem = <[u8]>::from_os_str(name).and_then(split_extension_at_end);
+        let Some(Ok(stem)) = stem.map(|(stem, _)| stem.to_os_str()) else {
+            break;
+        };
+        name = stem;
+    }
+    if name == file_name {
+        return append_ascii_suffix_to_os_str(name, "-output");
+    }
+    name.to_owned()
 }
 
 pub fn parse_format_flag(text: &str) -> Result<Vec<Extension>> {
@@ -265,6 +285,14 @@ pub fn extensions_from_path(path: &Path) -> Result<Vec<Extension>> {
     separate_known_extensions_from_name(path).map(|(_, extensions)| extensions)
 }
 
+/// Returns `archive.7z` for the first volume `archive.7z.001` of a split 7z archive.
+pub fn split_7z_base(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name().and_then(<[u8] as ByteSlice>::from_os_str)?;
+    let (base, number) = name.rsplit_once_str(b".")?;
+    let (_, extension) = split_extension_at_end(base)?;
+    (number == b"001" && extension.compression_formats == [SevenZip]).then(|| path.with_extension(""))
+}
+
 /// Panics if formats has an empty list of compression formats
 pub fn split_first_compression_format(formats: &[Extension]) -> (CompressionFormat, Vec<CompressionFormat>) {
     let mut extensions: Vec<CompressionFormat> = flatten_compression_formats(formats);
@@ -280,42 +308,19 @@ pub fn flatten_compression_formats(extensions: &[Extension]) -> Vec<CompressionF
         .collect()
 }
 
-/// Builds a suggested output file in scenarios where the user tried to compress
-/// a folder into a non-archive compression format, for error message purposes
-///
-/// E.g.: `build_suggestion("file.bz.xz", ".tar")` results in `Some("file.tar.bz.xz")`
-pub fn build_archive_file_suggestion(path: &Path, suggested_extension: &str) -> Option<String> {
-    let path = path.to_string_lossy();
-    let mut rest = &*path;
-    let mut position_to_insert = 0;
-
-    // Walk through the path to find the first supported compression extension
-    while let Some(pos) = rest.find('.') {
-        // Use just the text located after the dot we found
-        rest = &rest[pos + 1..];
-        position_to_insert += pos + 1;
-
-        // If the string contains more chained extensions, clip to the immediate one
-        let maybe_extension = {
-            let idx = rest.find('.').unwrap_or(rest.len());
-            &rest[..idx]
-        };
-
-        // If the extension we got is a supported extension, generate the suggestion
-        // at the position we found
-        if SUPPORTED_EXTENSIONS.contains(&maybe_extension) || SUPPORTED_ALIASES.contains(&maybe_extension) {
-            let mut path = path.to_string();
-            path.insert_str(position_to_insert - 1, suggested_extension);
-
-            return Some(path);
-        }
-    }
-
-    None
-}
-
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_extensions_are_case_insensitive() {
+        let (name, extensions) = separate_known_extensions_from_name(Path::new("Backup.TAR.Gz")).unwrap();
+
+        assert_eq!(name, Path::new("Backup"));
+        let formats: Vec<_> = extensions.iter().flat_map(|ext| &ext.compression_formats).collect();
+        assert_eq!(formats, [&Tar, &Gzip]);
+        // The user's spelling is kept for messages
+        assert_eq!(extensions[0].to_string(), "TAR");
+    }
+
     use super::*;
 
     #[test]
@@ -386,24 +391,14 @@ mod tests {
     }
 
     #[test]
-    fn builds_suggestion_correctly() {
-        assert_eq!(build_archive_file_suggestion(Path::new("linux.png"), ".tar"), None);
+    fn bz_is_not_treated_as_bzip2() {
+        assert!(!SUPPORTED_EXTENSIONS.contains(&"bz"));
         assert_eq!(
-            build_archive_file_suggestion(Path::new("linux.xz.gz.zst"), ".tar").unwrap(),
-            "linux.tar.xz.gz.zst"
+            separate_known_extensions_from_name("file.bz".as_ref()).unwrap(),
+            ("file.bz".as_ref(), vec![])
         );
-        assert_eq!(
-            build_archive_file_suggestion(Path::new("linux.pkg.xz.gz.zst"), ".tar").unwrap(),
-            "linux.pkg.tar.xz.gz.zst"
-        );
-        assert_eq!(
-            build_archive_file_suggestion(Path::new("linux.pkg.zst"), ".tar").unwrap(),
-            "linux.pkg.tar.zst"
-        );
-        assert_eq!(
-            build_archive_file_suggestion(Path::new("linux.pkg.info.zst"), ".tar").unwrap(),
-            "linux.pkg.info.tar.zst"
-        );
+        assert_eq!(parse_format_flag("bz2").unwrap(), vec![Extension::new([Bzip], "bz2")]);
+        assert!(parse_format_flag("bz").is_err());
     }
 
     #[test]

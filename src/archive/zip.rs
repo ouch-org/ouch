@@ -3,113 +3,47 @@
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
+    collections::HashSet,
     io::{self, prelude::*},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
-use filetime_creation::{FileTime, set_file_mtime};
 use fs_err as fs;
 use is_executable::is_executable;
 use same_file::Handle;
 use time::{OffsetDateTime, PrimitiveDateTime, UtcOffset};
-use zip::{self, DateTime, HasZipMetadata, ZipArchive, read::ZipFile};
+use zip::{self, DateTime, ZipArchive, read::ZipFile};
 
-#[cfg(unix)]
-use crate::utils::sanitize_archive_mode;
 use crate::{
     QuestionPolicy, Result,
     error::FinalError,
     info, info_accessible,
     list::{FileInArchive, ListFileType},
     utils::{
-        BytesFmt, FileType, FileVisibilityPolicy, PathFmt, canonicalize, cd_into_same_dir_as,
-        copy_limited_decompression, create_symlink, ensure_parent_dir_exists, get_invalid_utf8_paths,
-        is_same_file_as_output, pretty_format_list_of_paths, read_file_type, resolve_extraction_conflict,
-        strip_cur_dir, validate_dest_inside_root, validate_symlink_target,
+        BytesFmt, CreatedDirs, FileType, FileVisibilityPolicy, PathFmt, canonical_dest_inside_root, canonicalize,
+        cd_into_same_dir_as, copy_limited_decompression_shared, create_symlink, get_invalid_utf8_paths,
+        is_same_file_as_output, max_decompressed_bytes, pretty_format_list_of_paths, read_file_type,
+        resolve_extraction_conflict, sanitize_archive_mode, skip_link, validate_dest_inside_root,
+        validate_symlink_target, warn_skipping_special_file,
     },
     warning,
 };
 
-/// Does the host that created this zip entry treat `\` as a path separator?
-///
-/// DOS/Windows-family hosts (per the entry's "version made by" host field,
-/// APPNOTE 4.4.2.2) write `\` as their path separator, so backslashes in
-/// their entry names are structure. On Unix and other hosts a backslash is
-/// an ordinary filename character (APPNOTE 4.4.17.1 only allows `/`), so
-/// splitting on it silently restructures the extracted tree and breaks
-/// round trips of archives created on those hosts.
-fn backslash_is_separator(system: zip::System) -> bool {
-    use zip::System::*;
-    matches!(system, Dos | WindowsNTFS | VFAT | Os2 | AtariSt)
-}
-
-/// Whether an entry name must be resolved with the `zip` crate's Windows path rules.
-///
-/// On Windows, `\` is a separator for the extracting platform too, so every
-/// entry has to go through the crate's checks there, whatever host wrote it.
-fn uses_windows_names(system: zip::System) -> bool {
-    cfg!(windows) || backslash_is_separator(system)
-}
-
-/// Resolves the destination path of a zip entry.
-///
-/// The `zip` crate's `enclosed_name` parses entry names as Windows paths, so
-/// it treats `\` as a path separator for every entry. Whether that is
-/// right depends on the host that created the entry, so only delegate to it
-/// for DOS/Windows-family entries, and always on Windows; for everything else,
-/// split on `/` alone.
+// The zip crate treats backslashes as separators even for files written on Unix.
 fn entry_path<R: Read>(file: &ZipFile<'_, R>) -> Option<PathBuf> {
-    if uses_windows_names(file.get_metadata().system) {
-        file.enclosed_name()
-    } else {
-        enclosed_name_unix(file.name())
-    }
-}
-
-/// Resolves the display path of a zip entry, falling back to a mangled
-/// name when the entry name is unsafe, mirroring the `zip` crate's
-/// `enclosed_name().unwrap_or_else(mangled_name)` with the same
-/// creating-host distinction as [`entry_path`].
-fn entry_path_or_mangled<R: Read>(file: &ZipFile<'_, R>) -> PathBuf {
-    if uses_windows_names(file.get_metadata().system) {
-        file.enclosed_name().unwrap_or_else(|| file.mangled_name())
-    } else {
-        enclosed_name_unix(file.name()).unwrap_or_else(|| mangled_name_unix(file.name()))
-    }
-}
-
-fn mangled_name_unix(name: &str) -> PathBuf {
-    let no_null = name.split('\0').next().unwrap_or("");
-    no_null
-        .split('/')
-        .filter(|component| !matches!(*component, "" | "." | ".."))
-        .collect()
-}
-
-/// Like the `zip` crate's `enclosed_name`, but only treats `/` as a path
-/// separator, preserving literal backslashes in entry names.
-fn enclosed_name_unix(name: &str) -> Option<PathBuf> {
-    if name.contains('\0') {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut out_path = PathBuf::new();
-    for component in name.split('/') {
-        match component {
-            // Skip empty components (leading, repeated or trailing slashes)
-            // and current-directory components.
-            "" | "." => (),
-            ".." => {
-                depth = depth.checked_sub(1)?;
-                out_path.pop();
-            }
-            normal => {
-                depth += 1;
-                out_path.push(normal);
-            }
+    let enclosed = file.enclosed_name()?;
+    if cfg!(unix) && file.system() == zip::System::Unix && file.name_raw().contains(&b'\\') {
+        let name = file.name().ok()?;
+        let path = Path::new(name.as_ref());
+        if path
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            return Some(path.to_owned());
         }
     }
-    Some(out_path)
+    Some(enclosed)
 }
 
 /// Unpacks the archive given by `archive` into the folder given by `output_folder`.
@@ -125,6 +59,9 @@ where
 {
     let mut files_unpacked = 0;
     let mut archive = ZipArchive::new(reader)?;
+    // The limit counts the output of all entries together
+    let mut remaining = max_decompressed_bytes();
+    let mut dirs = CreatedDirs::new(output_folder);
 
     for idx in 0..archive.len() {
         let mut file = match password {
@@ -134,7 +71,9 @@ where
         let relpath = match entry_path(&file) {
             Some(path) => path,
             None => {
-                warning!("skipping entry {} with unsafe name: {}", idx, file.name());
+                let name = file.name().unwrap_or_else(|_| String::from_utf8_lossy(file.name_raw()));
+                warning!("skipping entry {} with unsafe name: {}", idx, name);
+                crate::utils::mark_entry_unextracted();
                 continue;
             }
         };
@@ -145,76 +84,71 @@ where
 
         display_zip_comment_if_exists(&file);
 
-        match file.name().ends_with('/') {
+        let mode = file.unix_mode();
+        let is_dir = file.name()?.ends_with('/');
+
+        if mode.is_some_and(|mode| mode & 0o170000 == 0o120000) {
+            // Symlink targets are arbitrary bytes on Unix, not guaranteed UTF-8; read as bytes.
+            let target_bytes = read_symlink_target(&mut file)?;
+            let target = symlink_target_from_bytes(&target_bytes);
+
+            if validate_symlink_target(&relpath, &target).is_err() {
+                skip_link(&file_path, &target, "it leads out of the output folder");
+                continue;
+            }
+            #[cfg(unix)]
+            let make_link = create_symlink;
+            #[cfg(windows)]
+            let make_link = |target: &Path, link: &Path| match is_dir {
+                true => std::os::windows::fs::symlink_dir(target, link),
+                false => create_symlink(target, link),
+            };
+            let Some(link) = dirs.place_link(&file_path, &target, question_policy, make_link)? else {
+                continue;
+            };
+            info!("linking {} -> \"{}\"", PathFmt(&link), target.display());
+            files_unpacked += 1;
+            continue;
+        }
+
+        match is_dir {
             _is_dir @ true => {
                 info!("Directory {} created", PathFmt(&file_path));
 
-                let mode = file.unix_mode();
-                let is_symlink = mode.is_some_and(|mode| mode & 0o170000 == 0o120000);
-
-                if is_symlink {
-                    // Symlink targets are arbitrary bytes on Unix, not guaranteed UTF-8; read as bytes.
-                    let mut target_bytes = Vec::new();
-                    file.read_to_end(&mut target_bytes)?;
-                    let target = symlink_target_from_bytes(&target_bytes);
-
-                    validate_symlink_target(&relpath, &target)?;
-                    #[cfg(unix)]
-                    std::os::unix::fs::symlink(&target, &file_path)?;
-                    #[cfg(windows)]
-                    std::os::windows::fs::symlink_dir(&target, file_path)?;
-                } else {
-                    fs::create_dir_all(&file_path)?;
-                }
+                // Only a Unix mode is used because a DOS read-only flag does not protect a folder
+                let mode = mode.filter(|_| file.system() == zip::System::Unix);
+                // Like in bsdtar a mode without a file type gets the execute bits that a folder needs
+                let execute = mode.map_or(0, |mode| if mode & 0o170000 == 0 { 0o111 } else { 0 });
+                let mode = mode.and_then(valid_unix_permissions).map(|mode| mode | execute);
+                dirs.create(&file_path, mode, modified_time(&file))?;
             }
             _is_file @ false => {
-                ensure_parent_dir_exists(&file_path)?;
-                let file_path = strip_cur_dir(file_path.as_path());
+                dirs.create(file_path.parent().unwrap_or(output_folder), None, None)?;
 
-                let mode = file.unix_mode();
-                let is_symlink = mode.is_some_and(|mode| mode & 0o170000 == 0o120000);
+                let Some(resolved) = resolve_extraction_conflict(&file_path, question_policy)? else {
+                    continue;
+                };
+                let resolved = canonical_dest_inside_root(output_folder, &resolved)?;
+                let file_path = resolved.as_path();
 
-                // Symlink creation fails on its own when the path is taken.
-                let mut resolved = None;
-                if !is_symlink {
-                    let Some(path) = resolve_extraction_conflict(file_path, question_policy)? else {
-                        continue;
-                    };
-                    resolved = Some(path);
+                #[cfg(unix)]
+                let mut output_file = {
+                    use fs_err::os::unix::fs::OpenOptionsExt;
+                    let mode = mode.and_then(valid_unix_permissions).unwrap_or(0o644);
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(mode)
+                        .open(file_path)?
+                };
+                #[cfg(not(unix))]
+                let mut output_file = fs::OpenOptions::new().write(true).create_new(true).open(file_path)?;
+                {
+                    copy_limited_decompression_shared(&mut file, &mut output_file, &mut remaining)?;
                 }
-                let file_path = resolved.as_deref().unwrap_or(file_path);
-
-                if is_symlink {
-                    // Symlink targets are arbitrary bytes on Unix, not guaranteed UTF-8; read as bytes.
-                    let mut target_bytes = Vec::new();
-                    file.read_to_end(&mut target_bytes)?;
-                    let target = symlink_target_from_bytes(&target_bytes);
-
-                    validate_symlink_target(&relpath, &target)?;
-                    info!("linking {} -> \"{}\"", PathFmt(file_path), target.display());
-
-                    create_symlink(&target, file_path)?;
-                } else {
-                    #[cfg(unix)]
-                    let mut output_file = {
-                        use fs_err::os::unix::fs::OpenOptionsExt;
-                        let mode = file.unix_mode().and_then(valid_unix_permissions).unwrap_or(0o644);
-                        fs::OpenOptions::new()
-                            .write(true)
-                            .create(true)
-                            .truncate(true)
-                            .mode(mode)
-                            .open(file_path)?
-                    };
-                    #[cfg(not(unix))]
-                    let mut output_file = fs::File::create(file_path)?;
-                    {
-                        copy_limited_decompression(&mut file, &mut output_file)?;
-                    }
-                    set_last_modified_time(&file, file_path)?;
-                    #[cfg(unix)]
-                    unix_set_permissions(file_path, &file)?;
-                }
+                dirs.note_refused(set_last_modified_time(&file, &output_file));
+                #[cfg(unix)]
+                dirs.note_refused(unix_set_permissions(file_path, &file));
 
                 // same reason is in _is_dir: long, often not needed text
                 info!("extracted ({}) {}", BytesFmt(file.size()), PathFmt(file_path));
@@ -224,6 +158,7 @@ where
         files_unpacked += 1;
     }
 
+    dirs.apply();
     Ok(files_unpacked)
 }
 
@@ -238,31 +173,21 @@ where
     let password = password.map(|p| p.to_owned());
 
     (0..archive.len()).map(move |idx| {
-        let zip_result = match password.clone() {
-            Some(password) => archive.by_index_decrypt(idx, &password),
-            None => archive.by_index(idx),
-        };
+        // The names and sizes are not encrypted, so they are read without the password
+        let file = archive.by_index_raw(idx)?;
 
-        let mut file = match zip_result {
-            Ok(f) => f,
-            Err(e) => return Err(e.into()),
+        let path = match entry_path(&file) {
+            Some(path) => path,
+            None => file.mangled_name()?,
         };
-
-        let path = entry_path_or_mangled(&file);
         let size = Some(file.size());
+        let is_dir = file.is_dir();
+        let is_symlink = file.unix_mode().is_some_and(|mode| mode & 0o170000 == 0o120000);
+        drop(file);
 
-        let file_type = if file.is_dir() {
+        let file_type = if is_dir {
             ListFileType::Directory
-        } else if let Some(target) = file
-            .unix_mode()
-            .filter(|mode| mode & 0o170000 == 0o120000)
-            .and_then(|_| {
-                let mut s = Vec::new();
-                file.read_to_end(&mut s)
-                    .ok()
-                    .map(|_| PathBuf::from(String::from_utf8_lossy(&s).into_owned()))
-            })
-        {
+        } else if is_symlink && let Some(target) = list_symlink_target(&mut archive, idx, password.as_deref()) {
             ListFileType::Symlink { target }
         } else {
             ListFileType::File
@@ -272,6 +197,21 @@ where
     })
 }
 
+/// Target of the symlink at `idx`, `None` if it cannot be read (e.g. it is encrypted and there is no password)
+fn list_symlink_target<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    idx: usize,
+    password: Option<&[u8]>,
+) -> Option<PathBuf> {
+    let mut file = match password {
+        Some(password) => archive.by_index_decrypt(idx, password),
+        None => archive.by_index(idx),
+    }
+    .ok()?;
+    let target = read_symlink_target(&mut file).ok()?;
+    Some(PathBuf::from(String::from_utf8_lossy(&target).into_owned()))
+}
+
 /// Compresses the archives given by `input_filenames` into the file given previously to `writer`.
 pub fn build_archive<W>(
     input_filenames: &[PathBuf],
@@ -279,6 +219,7 @@ pub fn build_archive<W>(
     writer: W,
     file_visibility_policy: FileVisibilityPolicy,
     follow_symlinks: bool,
+    password: Option<&[u8]>,
 ) -> Result<W>
 where
     W: Write + Seek,
@@ -290,6 +231,11 @@ where
     // the format is widely supported and the 20B cost is negligible
     let default_options = zip::write::SimpleFileOptions::default().large_file(true);
     let default_executable_options = default_options.unix_permissions(0o755);
+    // Zip cannot encrypt entry names, only the data of files and symlinks
+    let encrypted = |options: zip::write::SimpleFileOptions| match password {
+        Some(password) => options.with_aes_encryption_bytes(zip::AesMode::Aes256, password),
+        None => options,
+    };
 
     // Vec of any filename that failed the UTF-8 check
     let invalid_unicode_filenames = get_invalid_utf8_paths(input_filenames);
@@ -305,6 +251,7 @@ where
         return Err(error.into());
     }
 
+    let mut names = HashSet::new();
     for explicit_path in input_filenames {
         let previous_location = cd_into_same_dir_as(explicit_path)?;
         let _cwd_guard = crate::utils::CwdGuard::new(previous_location);
@@ -318,6 +265,20 @@ where
         for entry in iter {
             let path = entry?;
 
+            let (metadata, file_type) = {
+                if follow_symlinks {
+                    (path.metadata()?, read_file_type(canonicalize(&path)?)?)
+                } else {
+                    (path.symlink_metadata()?, read_file_type(&path)?)
+                }
+            };
+
+            // Skip special files before anything opens the path, opening a fifo blocks
+            let Some(file_type) = file_type else {
+                warn_skipping_special_file(&path);
+                continue;
+            };
+
             // Avoid compressing the output file into itself
             if let Ok(handle) = output_handle.as_ref()
                 && is_same_file_as_output(&path, handle)
@@ -326,15 +287,12 @@ where
                 continue;
             }
 
-            info!("Compressing {}", PathFmt(&path));
+            // Zip refuses a name twice and only equal files or folders can have the same name here
+            if !names.insert(path.clone()) {
+                continue;
+            }
 
-            let (metadata, file_type) = {
-                if follow_symlinks {
-                    (path.metadata()?, read_file_type(canonicalize(&path)?)?)
-                } else {
-                    (path.symlink_metadata()?, read_file_type(&path)?)
-                }
-            };
+            info!("Compressing {}", PathFmt(&path));
 
             #[cfg(unix)]
             let mode = metadata.permissions().mode();
@@ -356,14 +314,17 @@ where
                     #[cfg(unix)]
                     let options = options.unix_permissions(mode);
                     // Updated last modified time
-                    let last_modified_time = options.last_modified_time(get_last_modified_time(&file));
+                    let last_modified_time = options.last_modified_time(get_last_modified_time(&metadata));
 
-                    writer.start_file(entry_name, last_modified_time)?;
+                    writer.start_file(entry_name, encrypted(last_modified_time))?;
                     io::copy(&mut file, &mut writer)?;
                 }
                 FileType::Directory => {
+                    let options = default_options.last_modified_time(get_last_modified_time(&metadata));
+                    #[cfg(unix)]
+                    let options = options.unix_permissions(mode);
                     // Directory entries have no data and get an invalid size when ZIP64 is forced on
-                    writer.add_directory(entry_name, default_options.large_file(false))?;
+                    writer.add_directory(entry_name, options.large_file(false))?;
                 }
                 FileType::Symlink => {
                     let target_path = path.read_link()?;
@@ -378,7 +339,7 @@ where
                     #[cfg(windows)]
                     let symlink_options = default_options.unix_permissions(0o120777);
 
-                    writer.add_symlink(entry_name, target_name, symlink_options)?;
+                    writer.add_symlink(entry_name, target_name, encrypted(symlink_options))?;
                 }
             }
         }
@@ -388,8 +349,8 @@ where
     Ok(bytes)
 }
 
-/// Decode a zip symlink target's raw bytes into a path (lossless on Unix, lossy elsewhere).
-fn symlink_target_from_bytes(bytes: &[u8]) -> PathBuf {
+/// Decode a symlink target's raw bytes into a path (lossless on Unix, lossy elsewhere).
+pub(super) fn symlink_target_from_bytes(bytes: &[u8]) -> PathBuf {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -414,13 +375,14 @@ fn display_zip_comment_if_exists<R: Read>(file: &ZipFile<'_, R>) {
         // the future, maybe asking the user if he wants to display the comment
         // (informing him of its size) would be sensible for both normal and
         // accessibility mode..
-        info_accessible!("Found comment in {}: {}", file.name(), comment);
+        let name = file.name().unwrap_or_else(|_| String::from_utf8_lossy(file.name_raw()));
+        info_accessible!("Found comment in {}: {}", name, comment);
     }
 }
 
-fn get_last_modified_time(file: &fs::File) -> DateTime {
-    file.metadata()
-        .and_then(|metadata| metadata.modified())
+fn get_last_modified_time(metadata: &std::fs::Metadata) -> DateTime {
+    metadata
+        .modified()
         .ok()
         .and_then(|time| {
             let datetime = OffsetDateTime::from(time);
@@ -430,20 +392,19 @@ fn get_last_modified_time(file: &fs::File) -> DateTime {
         .unwrap_or_default()
 }
 
-fn set_last_modified_time<R: Read>(zip_file: &ZipFile<'_, R>, path: &Path) -> Result<()> {
-    let file_time = zip_file
-        .last_modified()
-        .and_then(|datetime| PrimitiveDateTime::try_from(datetime).ok())
-        .map(|pdt| {
-            let offset = local_offset_for(pdt).unwrap_or(UtcOffset::UTC);
-            file_time_from_local_datetime(pdt, offset)
-        });
-
-    if let Some(modification_time) = file_time {
-        set_file_mtime(path, modification_time)?;
+fn set_last_modified_time<R: Read>(zip_file: &ZipFile<'_, R>, output_file: &fs::File) -> Result<()> {
+    if let Some(modification_time) = modified_time(zip_file) {
+        output_file.file().set_modified(modification_time)?;
     }
 
     Ok(())
+}
+
+/// Modification time of a zip entry, which zip stores in local time
+fn modified_time<R: Read>(zip_file: &ZipFile<'_, R>) -> Option<SystemTime> {
+    let datetime = PrimitiveDateTime::try_from(zip_file.last_modified()?).ok()?;
+    let offset = local_offset_for(datetime).unwrap_or(UtcOffset::UTC);
+    Some(system_time_from_local_datetime(datetime, offset))
 }
 
 fn zip_datetime_from_offset(datetime: OffsetDateTime, offset: UtcOffset) -> Option<DateTime> {
@@ -465,14 +426,13 @@ fn local_offset_for(datetime: PrimitiveDateTime) -> Option<UtcOffset> {
     Some(offset)
 }
 
-fn file_time_from_local_datetime(datetime: PrimitiveDateTime, offset: UtcOffset) -> FileTime {
-    FileTime::from_unix_time(datetime.assume_offset(offset).unix_timestamp(), 0)
+fn system_time_from_local_datetime(datetime: PrimitiveDateTime, offset: UtcOffset) -> SystemTime {
+    datetime.assume_offset(offset).into()
 }
 
-/// A zip mode without Unix file-type bits isn't a real Unix mode, so its permissions are ignored.
-#[cfg(unix)]
+/// Some programs write garbage as the mode but a real one has a file type or lets the owner read
 fn valid_unix_permissions(mode: u32) -> Option<u32> {
-    (mode & 0o170000 != 0).then(|| sanitize_archive_mode(mode))
+    (mode & 0o170400 != 0).then(|| sanitize_archive_mode(mode))
 }
 
 #[cfg(unix)]
@@ -481,7 +441,7 @@ fn unix_set_permissions<R: Read>(file_path: &Path, file: &ZipFile<'_, R>) -> Res
 
     // Apply the entry's permissions only when it carries a valid Unix mode.
     if let Some(mode) = file.unix_mode().and_then(valid_unix_permissions) {
-        fs::set_permissions(file_path, Permissions::from_mode(mode))?;
+        fs::set_permissions(file_path, Permissions::from_mode(mode & !*crate::UMASK))?;
     }
 
     Ok(())
@@ -492,6 +452,17 @@ fn zip_non_utf8_error<'a>(path: &'a Path) -> impl Fn() -> FinalError + 'a {
         FinalError::with_title("Zip requires that all paths are valid UTF-8")
             .detail(format!("File {} has a non-UTF-8 path", PathFmt(path)))
     }
+}
+
+/// Read a symlink target, longer targets cannot exist and would only fill memory
+pub(super) fn read_symlink_target(file: impl Read) -> io::Result<Vec<u8>> {
+    const MAX_TARGET_LEN: u64 = 4096;
+    let mut target = Vec::new();
+    file.take(MAX_TARGET_LEN + 1).read_to_end(&mut target)?;
+    if target.len() as u64 > MAX_TARGET_LEN {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "symlink target is too long"));
+    }
+    Ok(target)
 }
 
 #[cfg(test)]
@@ -510,8 +481,11 @@ mod tests {
         let datetime = zip_datetime_from_offset(instant, offset).unwrap();
         assert_eq!(PrimitiveDateTime::try_from(datetime).unwrap(), local);
 
-        let file_time = file_time_from_local_datetime(local, offset);
-        assert_eq!(file_time.unix_seconds(), instant.unix_timestamp());
+        let system_time = system_time_from_local_datetime(local, offset);
+        assert_eq!(
+            OffsetDateTime::from(system_time).unix_timestamp(),
+            instant.unix_timestamp()
+        );
     }
 
     #[test]
@@ -525,7 +499,10 @@ mod tests {
         let datetime = zip_datetime_from_offset(instant, offset).unwrap();
         let local = PrimitiveDateTime::try_from(datetime).unwrap();
         let resolved_offset = local_offset_for(local).unwrap();
-        let file_time = file_time_from_local_datetime(local, resolved_offset);
-        assert_eq!(file_time.unix_seconds(), instant.unix_timestamp());
+        let system_time = system_time_from_local_datetime(local, resolved_offset);
+        assert_eq!(
+            OffsetDateTime::from(system_time).unix_timestamp(),
+            instant.unix_timestamp()
+        );
     }
 }

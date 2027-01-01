@@ -1,0 +1,6 @@
+---
+source: tests/ui.rs
+expression: "run_ouch(\"ouch decompress archive.7z.001 archive.7z.003\", dir)"
+---
+[ERROR] Split archive "archive.7z" is incomplete
+ - Next volume "archive.7z.002" not found

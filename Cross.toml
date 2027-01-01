@@ -1,8 +1,18 @@
 [build.env]
 passthrough = ["RUSTFLAGS", "OUCH_ARTIFACTS_FOLDER"]
 
+# The images are pinned by digest because a tag can change
+[target.x86_64-unknown-linux-musl]
+image = "ghcr.io/cross-rs/x86_64-unknown-linux-musl@sha256:79e3cf3994f70c6a318f003a94313d1b13a4de564e37998f9b0f7b1943153cf7" # 0.2.4
+
 [target.aarch64-unknown-linux-gnu]
-image = "ghcr.io/cross-rs/aarch64-unknown-linux-gnu:edge"
+image = "ghcr.io/cross-rs/aarch64-unknown-linux-gnu@sha256:a26134f59fbbe1e5ca5bbb855ab97eb8365de3d4c8a08efb2d6f6b475a79fd6a" # edge from 2026-12-18
+
+[target.aarch64-unknown-linux-musl]
+image = "ghcr.io/cross-rs/aarch64-unknown-linux-musl@sha256:bc51668f05f063030234df49145267791963a6c36d1e858b61c86654859c369c" # 0.2.4
 
 [target.armv7-unknown-linux-gnueabihf]
-image = "ghcr.io/cross-rs/armv7-unknown-linux-gnueabihf:edge"
+image = "ghcr.io/cross-rs/armv7-unknown-linux-gnueabihf@sha256:65d78ddc74a026b72426420934c5c84821752f81b9b6a1967077801bb2fd8753" # edge from 2026-12-18
+
+[target.armv7-unknown-linux-musleabihf]
+image = "ghcr.io/cross-rs/armv7-unknown-linux-musleabihf@sha256:dd17a0ad95a3fce9c15230f60f8ed3bf6e60d81de260fbb9e457e4a49de8a43a" # 0.2.4

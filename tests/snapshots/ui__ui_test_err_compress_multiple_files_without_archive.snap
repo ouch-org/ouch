@@ -1,0 +1,12 @@
+---
+source: tests/ui.rs
+expression: "run_ouch(\"ouch compress a b dir.gz.d/file.GZ.old.BZ3.xz\", dir)"
+---
+[ERROR] Cannot compress to "dir.gz.d/file.GZ.old.BZ3.xz"
+ - You are trying to compress multiple files.
+ - The compression format 'BZ3' does not accept multiple files.
+ - Formats that bundle files into an archive are tar, zip and 7z.
+
+hint: Try inserting 'tar.', 'zip.' or '7z.' before 'BZ3'.
+hint: From: "dir.gz.d/file.GZ.old.BZ3.xz"
+hint: To:   "dir.gz.d/file.GZ.old.tar.BZ3.xz"

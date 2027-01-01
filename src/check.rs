@@ -3,18 +3,22 @@
 #![warn(missing_docs)]
 
 use std::{
+    collections::{HashMap, HashSet},
     ffi::OsString,
+    io::{self, BufReader, Read},
     path::{Path, PathBuf},
 };
+
+use fs_err as fs;
 
 use crate::{
     QuestionAction, QuestionPolicy, Result,
     error::FinalError,
-    extension::{Extension, build_archive_file_suggestion},
+    extension::Extension,
     info_accessible,
     utils::{
-        NoQuotePathFmt, PathFmt, append_ascii_suffix_to_os_str, pretty_format_list_of_paths, try_infer_format,
-        user_wants_to_continue,
+        FileVisibilityPolicy, NoQuotePathFmt, PathFmt, append_ascii_suffix_to_os_str, canonicalize,
+        pretty_format_list_of_paths, try_infer_format, user_wants_to_continue,
     },
     warning,
 };
@@ -43,6 +47,7 @@ pub fn check_file_signature(
     path: &Path,
     extensions: &[Extension],
     question_policy: QuestionPolicy,
+    question_action: QuestionAction,
 ) -> Result<CheckFileSignatureControlFlow> {
     debug_assert!(path.file_name().is_some());
 
@@ -71,7 +76,7 @@ pub fn check_file_signature(
             );
 
             // TODO: change question to: "do you want to proceed regardless of that"?
-            if !user_wants_to_continue(path, question_policy, QuestionAction::Decompression)? {
+            if !user_wants_to_continue(path, question_policy, question_action)? {
                 return Ok(CheckFileSignatureControlFlow::HaltProgram);
             }
 
@@ -143,11 +148,7 @@ pub fn check_archive_formats_position(formats: &[Extension], output_path: &Path)
             .hint(format!(
                 "'{format}' is an archive format and must be at the start of the extension, for example '{format}.gz'."
             ))
-            .hint(format!(
-                "Otherwise, remove the last '{}' from {}.",
-                format,
-                PathFmt(output_path)
-            ));
+            .hint(format!("Otherwise, remove the last '{format}' from --format."));
 
         return Err(error.into());
     }
@@ -226,6 +227,77 @@ pub fn check_first_format_when_compressing<'a>(formats: &'a [Extension], output_
     })
 }
 
+/// Refuse different files that would replace each other when the archive is unpacked.
+pub fn check_files_with_same_name(files: &[PathBuf], output_path: &Path, policy: &FileVisibilityPolicy) -> Result<()> {
+    // An archive stores each input under its last name
+    let mut last_names = HashSet::new();
+    if files.iter().all(|file| last_names.insert(file.file_name())) {
+        return Ok(());
+    }
+
+    let mut stored = HashMap::new();
+    for file in files {
+        let parent = file.parent().unwrap_or(file);
+        let paths = policy.workaround_build_walker_or_broken_link_path(file, file.as_os_str());
+        for path in paths.flatten() {
+            let name = path.strip_prefix(parent).unwrap_or(&path).to_path_buf();
+            if let Some(other) = stored.insert(name, path.clone())
+                && !can_be_merged(&other, &path, policy.follow_symlinks)?
+            {
+                return Err(
+                    FinalError::with_title(format!("Cannot compress to {}", PathFmt(output_path)))
+                        .detail(format!(
+                            "{} and {} would get the same name in the archive",
+                            PathFmt(&other),
+                            PathFmt(&path)
+                        ))
+                        .hint("Rename one of them or compress them separately")
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Folders and equal files or links can be merged without a loss.
+fn can_be_merged(a: &Path, b: &Path, follow_symlinks: bool) -> Result<bool> {
+    if !follow_symlinks && (a.is_symlink() || b.is_symlink()) {
+        return Ok(a.is_symlink() && b.is_symlink() && fs::read_link(a)? == fs::read_link(b)?);
+    }
+    let (a_meta, b_meta) = (fs::metadata(a)?, fs::metadata(b)?);
+    if !a_meta.is_file() || !b_meta.is_file() {
+        return Ok(a_meta.is_dir() && b_meta.is_dir());
+    }
+    let bytes = |path| fs::File::open(path).map(|file| BufReader::new(file).bytes().map_while(io::Result::ok));
+    Ok(bytes(a)?.eq(bytes(b)?))
+}
+
+/// Check that all files and folders can be read before the old archive is removed.
+pub fn check_inputs_can_be_read(
+    files: &[PathBuf],
+    old_archive: &Path,
+    policy: &FileVisibilityPolicy,
+    reads_links: bool,
+) -> Result<()> {
+    // A broken link holds no old data
+    let Ok(old_archive) = canonicalize(old_archive) else {
+        return Ok(());
+    };
+    for file in files {
+        // This fails for a broken link and the files behind a link are checked
+        let file = if reads_links { canonicalize(file)? } else { file.clone() };
+        for path in policy.workaround_build_walker_or_broken_link_path(&file, file.as_os_str()) {
+            let path = path?;
+            // The old archive is never packed and a link can be stored without its target
+            if path.is_file() && (reads_links || !path.is_symlink()) && path != old_archive {
+                fs::File::open(path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Check if compression is invalid because an archive format is necessary.
 ///
 /// Non-archive formats don't support multiple file compression or folder compression.
@@ -252,23 +324,22 @@ pub fn check_invalid_compression_with_non_archive_format(
         "You are trying to compress a folder."
     };
 
+    // The extensions that ouch read from the output name
+    let extensions: String = formats.iter().map(|format| format!(".{format}")).collect();
+
     let (from_hint, to_hint) = if let Some(formats) = formats_from_flag {
         (
             format!("From: --format {formats}"),
             format!("To:   --format tar.{formats}"),
         )
-    } else if let Some(suggested_output_path) = build_archive_file_suggestion(output_path, ".tar") {
-        // This piece of code creates a suggestion for compressing multiple files
-        // It says:
-        // Change from file.bz.xz
-        // To          file.tar.bz.xz
+    } else if let Some(name) = output_path.to_string_lossy().strip_suffix(&extensions) {
+        // Suggest file.tar.bz2.xz for file.bz2.xz
         (
             format!("From: {}", PathFmt(output_path)),
-            format!("To:   \"{suggested_output_path}\""),
+            format!("To:   \"{name}.tar{extensions}\""),
         )
     } else {
-        // Could not build a suggestion (output path has no recognized compression extension)
-        // Fall back to generic hints
+        // The path ends with a slash after the extensions
         (
             format!("From: {}", PathFmt(output_path)),
             "To:   insert an archive format like '.tar.', '.zip.' or '.7z.' before the compression extension"

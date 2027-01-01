@@ -109,7 +109,8 @@ pub fn is_unsafe_display_char(ch: char) -> bool {
         '\u{2028}' | '\u{2029}' => true,
         '\u{202A}'..='\u{202E}' => true,
         '\u{2066}'..='\u{2069}' => true,
-        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{00AD}' | '\u{180E}' | '\u{034F}' | '\u{061C}' => true,
+        // ZWNJ and ZWJ are allowed because Persian words and emoji sequences need them
+        '\u{200B}' | '\u{FEFF}' | '\u{00AD}' | '\u{180E}' | '\u{034F}' | '\u{061C}' => true,
         _ => false,
     }
 }
