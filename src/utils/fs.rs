@@ -350,13 +350,15 @@ impl<R: Read> LimitedReader<R> {
 }
 
 pub fn copy_limited_decompression<R: Read, W: Write>(reader: R, writer: &mut W) -> io::Result<u64> {
-    copy_limited_decompression_shared(reader, writer, &mut max_decompressed_bytes())
+    copy_limited_decompression_shared(reader, writer, &mut max_decompressed_bytes(), None)
 }
 
 /// Like `io::copy` but with writes of up to 128 KiB instead of 8 KiB,
 /// because `io::copy` reads straight into the buffer of a `BufWriter`
-pub fn copy_buffered(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<u64> {
-    let mut writer = BufWriter::with_capacity(128 * 1024, writer);
+pub fn copy_buffered(reader: &mut impl Read, writer: &mut impl Write, size: Option<u64>) -> io::Result<u64> {
+    // Small files do not need a big buffer
+    let capacity = size.unwrap_or(u64::MAX).saturating_add(8 * 1024).min(128 * 1024) as usize;
+    let mut writer = BufWriter::with_capacity(capacity, writer);
     let copied = io::copy(reader, &mut writer)?;
     writer.flush()?;
     Ok(copied)
@@ -367,12 +369,13 @@ pub fn copy_limited_decompression_shared<R: Read, W: Write>(
     reader: R,
     writer: &mut W,
     remaining: &mut u64,
+    size: Option<u64>,
 ) -> io::Result<u64> {
     let mut limited = LimitedReader {
         inner: reader,
         remaining: *remaining,
     };
-    let copied = copy_buffered(&mut limited, writer);
+    let copied = copy_buffered(&mut limited, writer, size);
     *remaining = limited.remaining;
     copied
 }

@@ -279,7 +279,7 @@ pub fn decompress_file(options: DecompressOptions) -> Result<()> {
                 .write(true)
                 .create_new(true)
                 .open(&final_output_path)?;
-            copy_buffered(&mut reader, &mut writer)?;
+            copy_buffered(&mut reader, &mut writer, None)?;
             ControlFlow::Continue(DecompressionSummary::NonArchive {
                 output_path: final_output_path,
             })
