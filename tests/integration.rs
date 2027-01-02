@@ -437,6 +437,103 @@ fn unpack_rar() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// A wrong password for encrypted names must fail and --remove keeps the archive
+#[cfg(feature = "unrar")]
+#[test]
+fn unpack_rar_with_encrypted_names() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let data = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("tests/data/encrypted_names.rar");
+    let archive = dir.join("archive.rar");
+    fs::copy(data, &archive).unwrap();
+
+    let decompress = |password: &str| {
+        crate::utils::cargo_bin()
+            .current_dir(dir)
+            .args(["decompress", "archive.rar", "--remove", "--password", password])
+            .assert()
+    };
+    decompress("wrong").failure();
+    assert!(archive.exists());
+    decompress("secret").success();
+    assert!(!archive.exists());
+    assert_eq!(
+        "Testing 123\n",
+        fs::read_to_string(dir.join("archive/testfile.txt")).unwrap()
+    );
+}
+
+/// A damaged header can hide files so it must fail and --remove keeps the archive
+#[cfg(feature = "unrar")]
+#[test]
+fn unpack_rar_with_damaged_header_fails_and_keeps_archive() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let data = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("tests/data/testfile.rar5.rar");
+    let mut bytes = fs::read(data).unwrap();
+    let name = bytes.find(b"testfile.txt").unwrap();
+    bytes[name] ^= 1;
+    let archive = dir.join("archive.rar");
+    fs::write(&archive, bytes).unwrap();
+
+    crate::utils::cargo_bin()
+        .current_dir(dir)
+        .args(["decompress", "archive.rar", "--remove"])
+        .assert()
+        .failure();
+    assert!(archive.exists());
+}
+
+/// A split rar is unpacked from its first volume and keeps the good files when a later volume is bad
+#[cfg(feature = "unrar")]
+#[test]
+fn split_rar_archive() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let data = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("tests/data");
+    let add_volume = |name: &str| fs::copy(data.join(name), dir.join(name)).unwrap();
+    let ouch = |command: &str| {
+        crate::utils::cargo_bin()
+            .current_dir(dir)
+            .args([command, "split.part1.rar", "--yes"])
+            .assert()
+    };
+
+    add_volume("split.part1.rar");
+    fs::write(dir.join("split.part2.rar"), "").unwrap();
+    let list = ouch("list").failure();
+    assert!(list.get_output().stdout.find(b"first.txt").is_some());
+    ouch("decompress").failure();
+    assert!(dir.join("split.part1/first.txt").is_file());
+
+    add_volume("split.part2.rar");
+    ouch("list").failure();
+    ouch("decompress").failure();
+
+    add_volume("split.part3.rar");
+    let list = ouch("list").success();
+    assert!(list.get_output().stdout.find(b"split.txt").is_some());
+    ouch("decompress").success();
+    let content = fs::read_to_string(dir.join("split.part1/split.txt")).unwrap();
+    assert_eq!("split content\n".repeat(140), content);
+}
+
+/// Unpacking a rar stops at the size limit
+#[cfg(feature = "unrar")]
+#[test]
+fn unpack_rar_respects_the_size_limit() {
+    let (_tempdir, dir) = testdir().unwrap();
+    let archive = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("tests/data/testfile.rar5.rar");
+    let decompress = |limit: &str| {
+        crate::utils::cargo_bin()
+            .env("OUCH_MAX_DECOMPRESSED_BYTES", limit)
+            .arg("decompress")
+            .arg(&archive)
+            .arg("-d")
+            .arg(dir)
+            .assert()
+    };
+    decompress("11").failure();
+    decompress("12").success();
+}
+
 #[cfg(feature = "unrar")]
 #[test]
 fn unpack_rar_stdin() -> Result<(), Box<dyn std::error::Error>> {

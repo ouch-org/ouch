@@ -34,6 +34,7 @@ libc = "0.2.186"
 lz4_flex = "1.0.0"
 lzma-rust2 = "0.27.0"
 num_cpus = "1.17.0"
+rars = { version = "0.13.7", default-features = false, features = ["encryption", "parallel"], optional = true }
 rayon = "1.12.0"
 same-file = "1.0.6"
 sevenz-rust2 = { version = "0.30.0", features = ["compress", "aes256"] }
@@ -42,7 +43,6 @@ strum = { version = "0.28.0", features = ["derive"] }
 tar = "0.4.46"
 tempfile = "3.27.0"
 time = { version = "0.3.47", default-features = false, features = ["local-offset"] }
-unrar = { package = "unrar-ng", version = "0.7.6", optional = true }
 zip = { version = "9.2.1", default-features = false, features = [
     "time",
     "aes-crypto",
@@ -78,6 +78,7 @@ clap_mangen = "0.3.0"
 
 [features]
 default = ["unrar", "use_zlib", "use_zstd_thin", "bzip3"]
+unrar = ["dep:rars"]
 use_zlib = ["flate2/zlib-rs", "gzp/deflate_rust", "zip/deflate-flate2-zlib-rs"]
 use_zstd_thin = ["zstd/thin"]
 
