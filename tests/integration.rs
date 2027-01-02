@@ -3763,3 +3763,36 @@ fn sevenz_stores_empty_files_without_a_stream() {
         assert_eq!(entry.name() == "d/full", entry.has_stream());
     }
 }
+
+/// Canonical paths on a share start with `\\?\UNC\` on Windows.
+#[cfg(windows)]
+#[test]
+fn network_share_paths() {
+    let (_tempdir, dir) = testdir().unwrap();
+    // Windows shares `C:` as `\\localhost\C$`, but only administrators can open it
+    let share = PathBuf::from(format!(r"\\localhost\{}", dir.to_str().unwrap().replace(':', "$")));
+    if !share.is_dir() {
+        eprintln!("skipped, {} is not reachable", share.display());
+        return;
+    }
+    let before = &share.join("before");
+    fs::create_dir(before).unwrap();
+    fs::write(before.join("file"), "content").unwrap();
+
+    for ext in MainDirectoryExtension::iter() {
+        let archive = &share.join(format!("archive.{ext}"));
+        let after = &share.join(format!("after-{ext}"));
+        ouch!("c", before, archive);
+        ouch!("l", archive);
+        ouch!("d", archive, "-d", after);
+        assert_same_directory(before, after.join("before"), false);
+    }
+
+    // The current folder is canonicalized too
+    crate::utils::cargo_bin()
+        .args(["d", "archive.zip", "--yes"])
+        .current_dir(&share)
+        .assert()
+        .success();
+    assert_same_directory(before, share.join("archive/before"), false);
+}

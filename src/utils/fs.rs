@@ -5,6 +5,7 @@ use std::{
     cmp::Reverse,
     collections::HashMap,
     env,
+    ffi::OsString,
     io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -779,10 +780,20 @@ pub fn canonicalize(path: impl AsRef<Path>) -> Result<PathBuf> {
     let canonicalized = fs::canonicalize(path.as_ref())?;
 
     Ok(if cfg!(windows) {
-        strip_path_ascii_prefix(Cow::Owned(canonicalized), r"\\?\").into_owned()
+        strip_extended_path_prefix(canonicalized)
     } else {
         canonicalized
     })
+}
+
+/// Turns `\\?\C:\dir` into `C:\dir` and `\\?\UNC\server\share` into `\\server\share`.
+fn strip_extended_path_prefix(path: PathBuf) -> PathBuf {
+    if let Cow::Owned(share) = strip_path_ascii_prefix(Cow::Borrowed(&path), r"\\?\UNC\") {
+        let mut unc_path = OsString::from(r"\\");
+        unc_path.push(share);
+        return unc_path.into();
+    }
+    strip_path_ascii_prefix(Cow::Owned(path), r"\\?\").into_owned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumIs)]
@@ -910,6 +921,18 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("symlink"), "{err}");
         assert!(!outside.path().join("inner").exists());
+    }
+
+    #[test]
+    fn strip_extended_path_prefix_keeps_paths_absolute() {
+        for (path, expected) in [
+            (r"\\?\C:\dir\file", r"C:\dir\file"),
+            (r"\\?\UNC\server\share\file", r"\\server\share\file"),
+            (r"\\server\share\file", r"\\server\share\file"),
+            (r"C:\UNC\file", r"C:\UNC\file"),
+        ] {
+            assert_eq!(strip_extended_path_prefix(path.into()).as_os_str(), expected);
+        }
     }
 
     #[cfg(unix)]
