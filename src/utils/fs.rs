@@ -788,7 +788,8 @@ pub fn canonicalize(path: impl AsRef<Path>) -> Result<PathBuf> {
 
 /// Turns `\\?\C:\dir` into `C:\dir` and `\\?\UNC\server\share` into `\\server\share`.
 fn strip_extended_path_prefix(path: PathBuf) -> PathBuf {
-    if let Cow::Owned(share) = strip_path_ascii_prefix(Cow::Borrowed(&path), r"\\?\UNC\") {
+    if path.as_os_str().as_encoded_bytes().starts_with(br"\\?\UNC\") {
+        let share = strip_path_ascii_prefix(Cow::Owned(path), r"\\?\UNC\").into_owned();
         let mut unc_path = OsString::from(r"\\");
         unc_path.push(share);
         return unc_path.into();
